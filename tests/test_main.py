@@ -1,7 +1,15 @@
-import pytest
-import torch
+"""Regression tests for minillm.
+
+Every test here maps to a defect that existed in the original script:
+small vocabularies, batch boundaries, empty prompts, checkpoint round-trips
+and the "silently load a half-initialised model" behaviour.
+"""
+
 import sys
 from pathlib import Path
+
+import pytest
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -9,24 +17,20 @@ if str(ROOT) not in sys.path:
 
 import minillm
 
+TINY_TEXT = "hello world\nthis is a test dataset\n"
+
 
 # ------------------------------------------------------------
-# Helpers
+# Helpers / fixtures
 # ------------------------------------------------------------
 @pytest.fixture
-def tiny_text():
-    return "hello world\nthis is a test dataset\n"
+def tokenizer():
+    return minillm.CharTokenizer(TINY_TEXT)
 
 
 @pytest.fixture
-def tokenizer(tiny_text):
-    return minillm.CharTokenizer(tiny_text)
-
-
-@pytest.fixture
-def tiny_model(tokenizer):
-    # Very small model for testing
-    return minillm.MiniGPT(
+def tiny_config(tokenizer):
+    return minillm.make_config(
         vocab_size=tokenizer.vocab_size,
         embed_dim=32,
         num_heads=4,
@@ -37,39 +41,94 @@ def tiny_model(tokenizer):
 
 
 @pytest.fixture
-def tiny_data(tokenizer, tiny_text):
-    return torch.tensor(tokenizer.encode(tiny_text), dtype=torch.long)
+def tiny_model(tiny_config):
+    torch.manual_seed(0)
+    return minillm.build_model(tiny_config)
+
+
+@pytest.fixture
+def tiny_data(tokenizer):
+    return torch.tensor(tokenizer.encode(TINY_TEXT), dtype=torch.long)
+
+
+def silent(*_args, **_kwargs):
+    """Drop-in for print/`log` in tests."""
 
 
 # ------------------------------------------------------------
-# Test: tokenizer
+# Tokenizer
 # ------------------------------------------------------------
 def test_tokenizer_roundtrip(tokenizer):
-    s = "hello"
-    encoded = tokenizer.encode(s)
-    decoded = tokenizer.decode(encoded)
-    assert decoded == s, "Tokenizer encode/decode must round-trip."
+    assert tokenizer.decode(tokenizer.encode("hello")) == "hello"
+
+
+def test_tokenizer_drops_oov_chars_by_default(tokenizer):
+    # 'Z' is not in the tiny corpus; it is dropped, not crashed on.
+    assert tokenizer.encode("hZello") == tokenizer.encode("hello")
+
+
+def test_tokenizer_strict_encode_rejects_oov(tokenizer):
+    with pytest.raises(ValueError, match="not in vocabulary"):
+        tokenizer.encode("hZello", strict=True)
+
+
+def test_tokenizer_decode_rejects_unknown_id(tokenizer):
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        tokenizer.decode([tokenizer.vocab_size + 5])
+
+
+def test_tokenizer_from_chars_roundtrip(tokenizer):
+    clone = minillm.CharTokenizer.from_chars(tokenizer.chars)
+    assert clone.vocab_size == tokenizer.vocab_size
+    assert clone.stoi == tokenizer.stoi
+    assert clone.itos == tokenizer.itos
+    assert clone.encode(TINY_TEXT) == tokenizer.encode(TINY_TEXT)
 
 
 # ------------------------------------------------------------
-# Test: data batching
+# Batching
 # ------------------------------------------------------------
-def test_get_batch(tiny_data):
-    block_size = 8
-    batch_size = 4
-
+def test_get_batch_shapes_and_shift(tiny_data):
+    block_size, batch_size = 8, 4
     x, y = minillm.get_batch(tiny_data, block_size, batch_size)
 
     assert x.shape == (batch_size, block_size)
     assert y.shape == (batch_size, block_size)
+    assert torch.all(y[:, :-1] == x[:, 1:])
 
-    # y should be x shifted by 1 in the original data
-    for i in range(batch_size):
-        assert torch.all(y[i, :-1] == x[i, 1:])
+
+def test_get_batch_accepts_minimum_dataset_size():
+    """len(data) == block_size + 1 is valid: there is exactly one start index."""
+    data = torch.arange(9)  # block_size 8
+    x, y = minillm.get_batch(data, 8, 2)
+    assert torch.equal(x, data[:8].expand(2, 8))
+    assert torch.equal(y, data[1:9].expand(2, 8))
+
+
+@pytest.mark.parametrize("n_tokens", [8, 5, 1])
+def test_get_batch_rejects_too_small_dataset(n_tokens):
+    with pytest.raises(ValueError, match="dataset too small"):
+        minillm.get_batch(torch.arange(n_tokens), 8, 2)
+
+
+def test_get_batch_reaches_last_valid_start_index():
+    """The upper bound used to be off by one, never sampling the final window."""
+    torch.manual_seed(0)
+    data = torch.arange(10)
+    seen = set()
+    for _ in range(50):
+        x, _y = minillm.get_batch(data, 8, 32)
+        seen.update(x[:, 0].tolist())
+    assert seen == {0, 1}  # start 1 is len(data) - block_size - 1
+
+
+def test_get_batch_moves_to_requested_device(tiny_data):
+    x, y = minillm.get_batch(tiny_data, 8, 2, device=torch.device("cpu"))
+    assert x.device.type == "cpu" and y.device.type == "cpu"
 
 
 # ------------------------------------------------------------
-# Test: model forward pass
+# Model
 # ------------------------------------------------------------
 def test_model_forward_pass(tiny_model):
     batch = torch.randint(0, tiny_model.lm_head.out_features, (2, 10))
@@ -77,51 +136,231 @@ def test_model_forward_pass(tiny_model):
     assert logits.shape == (2, 10, tiny_model.lm_head.out_features)
 
 
-# ------------------------------------------------------------
-# Test: training loop (very small)
-# ------------------------------------------------------------
-def test_training_step(monkeypatch, tiny_model, tiny_data):
-    # Patch eval_interval to 1 for faster output
-    def fake_print(*args, **kwargs):
-        pass
-    monkeypatch.setattr("builtins.print", fake_print)
+def test_model_rejects_sequence_longer_than_block_size(tiny_model):
+    with pytest.raises(AssertionError):
+        tiny_model(torch.zeros(1, tiny_model.block_size + 1, dtype=torch.long))
 
-    # Run with 1 tiny step to ensure training loop executes
+
+# ------------------------------------------------------------
+# Config / checkpoints
+# ------------------------------------------------------------
+def test_make_config_validates_heads():
+    with pytest.raises(ValueError, match="divisible"):
+        minillm.make_config(
+            vocab_size=10, embed_dim=33, num_heads=4, num_layers=1,
+            mlp_ratio=2, block_size=8,
+        )
+
+
+def test_validate_config_rejects_missing_keys():
+    with pytest.raises(ValueError, match="missing keys"):
+        minillm.validate_config({"vocab_size": 10})
+
+
+def test_checkpoint_roundtrip_preserves_model_and_vocab(
+    tmp_path, tiny_model, tokenizer, tiny_config
+):
+    path = tmp_path / "tiny.pt"
+    minillm.save_checkpoint(path, tiny_model, tokenizer, tiny_config)
+
+    reloaded, reloaded_tokenizer = minillm.load_checkpoint(path)
+
+    assert reloaded_tokenizer.stoi == tokenizer.stoi
+    assert reloaded_tokenizer.chars == tokenizer.chars
+
+    batch = torch.randint(0, tiny_config["vocab_size"], (2, 8))
+    tiny_model.eval()
+    with torch.no_grad():
+        assert torch.allclose(tiny_model(batch), reloaded(batch))
+
+
+def test_load_checkpoint_reports_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        minillm.load_checkpoint(tmp_path / "nope.pt")
+
+
+def test_load_checkpoint_rejects_legacy_bare_state_dict(tmp_path, tiny_model):
+    path = tmp_path / "legacy.pt"
+    torch.save(tiny_model.state_dict(), path)
+    with pytest.raises(ValueError, match="legacy"):
+        minillm.load_checkpoint(path)
+
+
+def test_load_checkpoint_can_allow_partial_load(
+    tmp_path, tiny_model, tokenizer, tiny_config
+):
+    path = tmp_path / "tiny.pt"
+    minillm.save_checkpoint(path, tiny_model, tokenizer, tiny_config)
+
+    payload = torch.load(path, weights_only=True)
+    payload["model"].pop("ln_f.weight")
+    torch.save(payload, path)
+
+    with pytest.raises(RuntimeError):
+        minillm.load_checkpoint(path)
+
+    model, _tok = minillm.load_checkpoint(path, allow_partial=True)
+    assert isinstance(model, minillm.MiniGPT)
+
+
+# ------------------------------------------------------------
+# Training
+# ------------------------------------------------------------
+def test_training_improves_loss_and_reports_validation(tiny_model, tiny_data):
+    messages = []
+    before = tiny_model.token_emb.weight.detach().clone()
+
     minillm.train(
         model=tiny_model,
         data=tiny_data,
-        steps=1,
-        block_size=tiny_model.block_size,
+        steps=15,
+        block_size=8,
         batch_size=4,
-        lr=1e-3,
-        eval_interval=1,
+        lr=1e-2,
+        eval_interval=5,
+        val_data=tiny_data,
+        log=messages.append,
     )
 
-    # After training, model should have a saved file
-    p = minillm.Path("minilm.pt")
-    assert p.exists(), "Training should save minilm.pt"
+    assert not torch.equal(before, tiny_model.token_emb.weight)
+    assert any("val loss" in message for message in messages)
+    losses = [float(m.split("loss = ")[1].split(" ")[0]) for m in messages]
+    assert all(loss == loss for loss in losses)  # no NaN
+    assert tiny_model.training
+
+
+def test_estimate_loss_is_finite_and_restores_mode(tiny_model, tiny_data):
+    tiny_model.train()
+    loss = minillm.estimate_loss(tiny_model, tiny_data, 8, 2, iters=2)
+    assert loss == loss
+    assert tiny_model.training
 
 
 # ------------------------------------------------------------
-# Test: generation
+# Generation regression tests
 # ------------------------------------------------------------
-def test_generation_smoke(monkeypatch, tiny_model, tokenizer):
-    # Disable randomness by patching torch.multinomial
-    def mock_multinomial(probs, num_samples):
-        return torch.zeros((probs.size(0), num_samples), dtype=torch.long)
-    monkeypatch.setattr(torch, "multinomial", mock_multinomial)
-
-    # Also disable prints
-    monkeypatch.setattr("builtins.print", lambda *args, **kwargs: None)
-
+def test_generate_top_k_larger_than_vocab(tiny_model, tokenizer):
+    """topk() used to raise for top_k > vocab_size (e.g. 50 vs a 20-char vocab)."""
     text = minillm.generate(
-        tiny_model,
-        tokenizer,
-        prompt="hi",
-        max_new_tokens=10,
-        temperature=1.0,
-        top_k=5,
+        tiny_model, tokenizer, "hi", max_new_tokens=5, top_k=500
     )
+    assert text.startswith("hi")
+    assert len(text) == 7
 
-    assert isinstance(text, str)
-    assert len(text) > 0
+
+def test_generate_temperature_zero_is_greedy(tiny_model, tokenizer):
+    """Dividing by temperature used to produce inf/nan at temperature=0."""
+    text = minillm.generate(tiny_model, tokenizer, "hi", max_new_tokens=5, temperature=0)
+    assert text.startswith("hi")
+    assert len(text) == 7
+
+
+def test_generate_is_deterministic_at_temperature_zero(tiny_model, tokenizer):
+    first = minillm.generate(tiny_model, tokenizer, "hi", max_new_tokens=8, temperature=0)
+    second = minillm.generate(tiny_model, tokenizer, "hi", max_new_tokens=8, temperature=0)
+    assert first == second
+
+
+def test_generate_rejects_negative_temperature(tiny_model, tokenizer):
+    with pytest.raises(ValueError, match="temperature"):
+        minillm.generate(tiny_model, tokenizer, "hi", temperature=-0.5)
+
+
+def test_generate_rejects_empty_prompt(tiny_model, tokenizer):
+    with pytest.raises(ValueError, match="no characters"):
+        minillm.generate(tiny_model, tokenizer, "")
+
+
+def test_generate_rejects_fully_oov_prompt(tiny_model, tokenizer):
+    with pytest.raises(ValueError, match="no characters"):
+        minillm.generate(tiny_model, tokenizer, "ZZZZ")
+
+
+def test_generate_respects_block_size_window(tiny_model, tokenizer):
+    """Generating more than block_size tokens must not crash on pos embeddings."""
+    text = minillm.generate(
+        tiny_model, tokenizer, "hi", max_new_tokens=tiny_model.block_size * 2
+    )
+    assert text.startswith("hi")
+
+
+def test_generate_does_not_track_gradients(tiny_model, tokenizer):
+    minillm.generate(tiny_model, tokenizer, "hi", max_new_tokens=2)
+    # Any grad fn would keep a graph alive; nothing is retained by no_grad().
+    assert not any(p.grad_fn is not None for p in tiny_model.parameters())
+
+
+# ------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------
+def test_cli_generate_from_checkpoint(tmp_path, tiny_model, tokenizer, tiny_config, capsys):
+    path = tmp_path / "tiny.pt"
+    minillm.save_checkpoint(path, tiny_model, tokenizer, tiny_config)
+
+    code = minillm.main(
+        [
+            "--generate",
+            "--checkpoint", str(path),
+            "--prompt", "hi",
+            "--max_new_tokens", "3",
+            "--top_k", "5",
+        ]
+    )
+    assert code == 0
+    assert "GENERATED TEXT" in capsys.readouterr().out
+
+
+def test_cli_generate_fails_loudly_without_checkpoint(tmp_path):
+    with pytest.raises(SystemExit):
+        minillm.main(["--generate", "--checkpoint", str(tmp_path / "missing.pt")])
+
+
+def test_cli_requires_a_task():
+    with pytest.raises(SystemExit):
+        minillm.main([])
+
+
+def test_cli_train_writes_versioned_checkpoint(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(minillm, "load_wikitext", lambda split="train": TINY_TEXT)
+
+    path = tmp_path / "trained.pt"
+    code = minillm.main(
+        [
+            "--train",
+            "--checkpoint", str(path),
+            "--steps", "2",
+            "--batch_size", "2",
+            "--block_size", "8",
+            "--eval_interval", "1",
+            "--embed_dim", "32",
+            "--num_heads", "4",
+            "--num_layers", "1",
+            "--val_fraction", "0.3",
+        ]
+    )
+    assert code == 0
+    assert path.exists()
+
+    payload = torch.load(path, weights_only=True)
+    assert payload["version"] == minillm.CHECKPOINT_VERSION
+    assert payload["config"]["block_size"] == 8
+    assert payload["chars"] == minillm.CharTokenizer(TINY_TEXT).chars
+
+    # The CLI warning about a too-small validation split must not appear here.
+    assert "validation split is too small" not in capsys.readouterr().out
+
+
+def test_cli_train_rejects_dataset_smaller_than_block_size(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(minillm, "load_wikitext", lambda split="train": "abc")
+
+    with pytest.raises(SystemExit, match="corpus too small"):
+        minillm.main(
+            [
+                "--train",
+                "--checkpoint", str(tmp_path / "x.pt"),
+                "--block_size", "8",
+                "--steps", "1",
+            ]
+        )

@@ -1,37 +1,50 @@
 """
-minilm.py — Teaching Edition, Fully Configurable Hyperparameters.
+minillm.py — Teaching Edition, Fully Configurable Hyperparameters.
 
 This script demonstrates:
-1. Loading the Salesforce/WikiText dataset (wikitext-2)
-2. A character-level tokenizer
+1. Loading the Salesforce/WikiText dataset (wikitext-2), with a fallback corpus
+2. A character-level tokenizer that can be serialised into a checkpoint
 3. A GPT-style architecture with configurable layers, heads, MLP ratio, etc.
-4. Training loop with evaluation interval
-5. Text generation
+4. Training loop with gradient clipping and periodic validation
+5. Text generation with temperature / top-k sampling
+6. Self-describing checkpoints (weights + model config + character vocabulary)
+7. A CLI that runs on CPU, CUDA or Apple MPS
 
-Run training:
+Run training (also writes a self-describing checkpoint):
     python minillm.py --train --steps 500 --embed_dim 256 --num_layers 4
 
 Run generation:
     python minillm.py --generate --prompt "Hello world:"
 
 Dependencies:
-    pip install torch datasets
+    pip install torch
+    pip install datasets   # optional; a small built-in corpus is used if absent
 """
+
+import argparse
+import math
+import sys
+from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
-import random
-import argparse
-from pathlib import Path
 
 # ---------------------------------------------------------
-# DATA LOADING — uses HuggingFace Wikitext
+# DATA LOADING — uses HuggingFace WikiText, with an offline fallback
 # ---------------------------------------------------------
 def load_wikitext(split="train"):
     """
-    Load Salesforce/WikiText (wikitext-2-v1). Falls back if offline.
+    Load Salesforce/WikiText (wikitext-2-v1).
+
+    `datasets` is an optional dependency. If the package is missing, or the
+    download fails (offline, renamed dataset, rate limit, ...), the reason is
+    printed and a tiny built-in sample is returned instead. That fallback has
+    only ~25 distinct characters, so a model trained on it learns almost
+    nothing -- it exists so the script still runs end to end.
+
+    Generation-only runs never call this function: a checkpoint carries its own
+    character vocabulary.
     """
     try:
         from datasets import load_dataset
@@ -39,8 +52,12 @@ def load_wikitext(split="train"):
         text = "\n".join(ds[split]["text"])
         print(f"[INFO] Loaded WikiText ({split}) with {len(text)} characters.")
         return text
-    except Exception:
-        print("[WARN] Could not load WikiText from HuggingFace; using fallback text.")
+    except Exception as exc:
+        if isinstance(exc, ImportError):
+            reason = "the `datasets` package is not installed"
+        else:
+            reason = f"{type(exc).__name__}: {exc}"
+        print(f"[WARN] Could not load WikiText from HuggingFace ({reason}); using fallback text.")
         return (
             "This is fallback sample text used only when the real dataset "
             "cannot be downloaded.\n"
@@ -52,15 +69,24 @@ def load_wikitext(split="train"):
 class CharTokenizer:
     """
     Simple transparent character-level tokenizer.
-    
+
     This tokenizer converts text into sequences of integers (tokens) and back,
     operating at the character level rather than word or subword level.
-    
+
+    The vocabulary is the *sorted* set of characters in the corpus. That order is
+    part of the checkpoint format: `stoi`/`itos` are only meaningful together
+    with the exact same `chars` list, which is why checkpoints store it and
+    `from_chars()` rebuilds it.
+
     Example:
         text = "hello world"
         tokenizer = CharTokenizer(text)
         encoded = tokenizer.encode("hello")  # Returns list of integers
         decoded = tokenizer.decode(encoded)  # Returns "hello"
+
+        # Same vocabulary, rebuilt from a checkpoint:
+        clone = CharTokenizer.from_chars(tokenizer.chars)
+        assert clone.stoi == tokenizer.stoi
     """
     
     def __init__(self, text):
@@ -75,6 +101,7 @@ class CharTokenizer:
             1. Extract all unique characters from the text
             2. Sort them alphabetically for consistent ordering
             3. Create bidirectional mappings between characters and integers
+            4. Keep the ordered character list for checkpoint serialisation
         """
         # Extract unique characters and sort them alphabetically
         # Example: "hello" -> ['e', 'h', 'l', 'o']
@@ -94,47 +121,84 @@ class CharTokenizer:
         # This is needed when initializing the embedding layer in the model
         self.vocab_size = len(self.stoi)
 
-    def encode(self, s):
+        # Ordered vocabulary, kept verbatim so the tokenizer can be serialised
+        # into a checkpoint (see CharTokenizer.from_chars).
+        self.chars = chars
+
+    @classmethod
+    def from_chars(cls, chars):
+        """
+        Rebuild a tokenizer from a saved character vocabulary.
+
+        The characters are re-sorted so the resulting stoi/itos mappings are
+        identical to the ones built by __init__ from the original corpus.
+        """
+        return cls("".join(chars))
+
+    def encode(self, s, strict=False):
         """
         Convert a string into a list of integer tokens.
-        
+
         Args:
             s (str): The text string to encode
-        
+            strict (bool): If True, raise ValueError when `s` contains a
+                           character outside the vocabulary. If False (the
+                           default) those characters are silently dropped, so
+                           decode(encode(s)) may be shorter than `s`.
+
         Returns:
             list[int]: List of integer tokens representing the input string
-        
+
         Process:
             - Iterates through each character in the input string
             - Looks up the character's integer ID in the stoi dictionary
-            - Skips any characters not in the vocabulary (silently filters them)
-        
+            - Drops characters not in the vocabulary unless strict=True
+
+        Raises:
+            ValueError: if strict=True and an unknown character is present.
+
         Example:
             If stoi = {'h': 1, 'e': 2, 'l': 3, 'o': 4}
             encode("hello") -> [1, 2, 3, 3, 4]
         """
+        if strict:
+            unknown = sorted({c for c in s if c not in self.stoi})
+            if unknown:
+                raise ValueError(f"characters not in vocabulary: {''.join(unknown)!r}")
         return [self.stoi[c] for c in s if c in self.stoi]
 
     def decode(self, ids):
         """
         Convert a list of integer tokens back into a readable string.
-        
+
         Args:
             ids (list[int]): List of integer tokens to decode
-        
+
         Returns:
             str: The reconstructed text string
-        
+
         Process:
             - Iterates through each integer token
             - Looks up the corresponding character in the itos dictionary
             - Joins all characters together into a single string
-        
+
+        Raises:
+            ValueError: if an id is outside [0, vocab_size). That usually means
+                        the tokenizer does not match the model's vocabulary, so
+                        the message names the offending id rather than leaking a
+                        bare KeyError.
+
         Example:
             If itos = {1: 'h', 2: 'e', 3: 'l', 4: 'o'}
             decode([1, 2, 3, 3, 4]) -> "hello"
         """
-        return "".join(self.itos[i] for i in ids)
+        try:
+            return "".join(self.itos[i] for i in ids)
+        except KeyError as exc:
+            raise ValueError(
+                f"token id {exc.args[0]} is outside the vocabulary "
+                f"(size {self.vocab_size})"
+            ) from None
 
 # ---------------------------------------------------------
 # TRANSFORMER MODULES
@@ -159,7 +223,9 @@ class SelfAttention(nn.Module):
     Args:
         dim (int): Embedding dimension (must be divisible by num_heads)
         num_heads (int): Number of parallel attention heads
-        block_size (int): Maximum sequence length for the causal mask
+        block_size (int): Maximum sequence length for the causal mask. The mask
+                          is a registered buffer, so it is stored in checkpoints
+                          and restored when the model is rebuilt.
     """
     
     def __init__(self, dim, num_heads, block_size):
@@ -194,7 +260,10 @@ class SelfAttention(nn.Module):
         #    [1, 1, 0, 0],     Position 1 can see positions 0-1
         #    [1, 1, 1, 0],     Position 2 can see positions 0-2
         #    [1, 1, 1, 1]]     Position 3 can see positions 0-3
-        # register_buffer ensures this is saved with the model but not trained
+        # register_buffer ensures this travels in the state_dict with the model
+        # but is never updated by the optimizer. Checkpoints therefore restore
+        # the mask too, which is why block_size is part of the saved config.
+        # (Use register_buffer(..., persistent=False) to keep it out of files.)
         self.register_buffer("mask", torch.tril(torch.ones(block_size, block_size)))
 
     def forward(self, x):
@@ -599,10 +668,14 @@ class MiniGPT(nn.Module):
         # Extract dimensions from input
         B, T = idx.shape  # Batch size and sequence length
         
-        # Validate sequence length
-        # If T > block_size, the positional embeddings won't be defined
-        # and the attention masks will be too small
-        assert T <= self.block_size, "Input sequence too long."
+        # Validate sequence length. If T > block_size the position-embedding
+        # lookup is out of range and the causal mask is too small, so fail fast.
+        # NOTE: this is an assert (a development-time check): it is disabled
+        # under `python -O`. The CLI never triggers it because generate()
+        # truncates the context window to block_size.
+        assert T <= self.block_size, (
+            f"input sequence length {T} exceeds block_size {self.block_size}"
+        )
 
         # === STEP 1: CREATE EMBEDDINGS ===
         
@@ -665,6 +738,235 @@ class MiniGPT(nn.Module):
         return logits
 
 # ---------------------------------------------------------
+# CONFIG, CHECKPOINTS AND EVALUATION
+# ---------------------------------------------------------
+#
+# A checkpoint is meant to be a *complete description* of a runnable model:
+#
+#     {"version": 2,
+#      "config": {vocab_size, embed_dim, num_heads, num_layers, mlp_ratio,
+#                 block_size},
+#      "chars":  [...ordered character vocabulary...],
+#      "model":  {...state_dict...}}
+#
+# The original script saved a bare state_dict, which forced the user to
+# remember five hyperparameters *and* rebuild the exact same tokenizer before
+# loading. Any mismatch produced either a size-mismatch crash or -- worse -- a
+# silently half-initialised model that generated noise. Storing the config and
+# vocabulary makes loading deterministic and lets --generate run without the
+# training corpus.
+
+# The only keys needed to rebuild a MiniGPT from a checkpoint.
+MODEL_CONFIG_KEYS = (
+    "vocab_size",
+    "embed_dim",
+    "num_heads",
+    "num_layers",
+    "mlp_ratio",
+    "block_size",
+)
+
+# Bump when the payload layout changes; load_checkpoint() refuses to guess.
+CHECKPOINT_VERSION = 2
+
+
+def validate_config(config):
+    """
+    Validate a model config dict and return it with plain int values.
+
+    This is the single gatekeeper for architecture numbers: make_config() calls
+    it when building a model, and load_checkpoint() calls it on whatever a file
+    claims to contain. In particular it enforces the constraint that multi-head
+    attention really needs (embed_dim divisible by num_heads), which used to be
+    a bare assert inside SelfAttention.
+    """
+    missing = [key for key in MODEL_CONFIG_KEYS if key not in config]
+    if missing:
+        raise ValueError(f"model config is missing keys: {missing}")
+
+    cfg = {key: int(config[key]) for key in MODEL_CONFIG_KEYS}
+    for key, value in cfg.items():
+        if value <= 0:
+            raise ValueError(f"{key} must be positive, got {value}")
+    if cfg["embed_dim"] % cfg["num_heads"] != 0:
+        raise ValueError(
+            f"embed_dim ({cfg['embed_dim']}) must be divisible by "
+            f"num_heads ({cfg['num_heads']})"
+        )
+    return cfg
+
+
+def make_config(vocab_size, embed_dim, num_heads, num_layers, mlp_ratio, block_size):
+    """Build a validated model config (the thing stored in a checkpoint)."""
+    return validate_config(
+        {
+            "vocab_size": vocab_size,
+            "embed_dim": embed_dim,
+            "num_heads": num_heads,
+            "num_layers": num_layers,
+            "mlp_ratio": mlp_ratio,
+            "block_size": block_size,
+        }
+    )
+
+
+def build_model(config, device="cpu"):
+    """Instantiate MiniGPT from a config dict and move it to `device`."""
+    return MiniGPT(**validate_config(config)).to(device)
+
+
+def save_checkpoint(path, model, tokenizer, config):
+    """
+    Save weights together with everything needed to rebuild the model.
+
+    Payload layout (versioned by CHECKPOINT_VERSION):
+        version: payload layout, so loaders can refuse unknown formats
+        config:  architecture numbers -> rebuild the identical MiniGPT
+        chars:   ordered vocabulary -> rebuild the identical CharTokenizer
+        model:   state_dict (includes the causal-mask buffers)
+
+    A bare state_dict is not enough: without the config and the character
+    vocabulary the checkpoint cannot be reloaded for generation. That was the
+    original design, and it produced size-mismatch crashes or silently random
+    models whenever the user forgot a hyperparameter.
+    """
+    # validate_config() normalises the values to plain ints, which keeps the
+    # payload portable across torch versions and checkpoints written elsewhere.
+    payload = {
+        "version": CHECKPOINT_VERSION,
+        "config": validate_config(config),
+        # One sorted list is smaller and JSON-friendly; from_chars() rebuilds
+        # stoi/itos in exactly the same order as the training tokenizer.
+        "chars": list(tokenizer.chars),
+        "model": model.state_dict(),
+    }
+    torch.save(payload, path)
+    print(f"[INFO] Checkpoint saved to {path}")
+
+
+def load_checkpoint(path, device="cpu", allow_partial=False):
+    """
+    Rebuild (model, tokenizer) from a checkpoint written by save_checkpoint().
+
+    Steps:
+        1. Read the file with weights_only=True (no arbitrary code execution)
+        2. Reject legacy bare state_dicts, which cannot be reloaded safely
+        3. Rebuild the tokenizer from `chars` and the model from `config`
+        4. Load the weights strictly
+
+    Raises instead of silently generating from a half-initialised model: a
+    warning followed by garbage output is worse than a clear error.
+    `allow_partial=True` downgrades missing/unexpected tensors to a filtered
+    load; it is only useful for hand-edited checkpoints.
+
+    Returns:
+        (model, tokenizer) with the model already moved to `device`.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"checkpoint not found: {path}")
+
+    # weights_only=True keeps torch.load from unpickling arbitrary objects.
+    # The payload only contains dicts/lists/strings/tensors, so it loads fine.
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:  # torch < 1.13 has no weights_only argument
+        payload = torch.load(path, map_location="cpu")
+
+    is_versioned = (
+        isinstance(payload, dict)
+        and "model" in payload
+        and "config" in payload
+        and "chars" in payload
+    )
+    if not is_versioned:
+        raise ValueError(
+            f"{path} is a legacy/bare state_dict checkpoint. It does not record "
+            "the model config or character vocabulary, so it cannot be reloaded "
+            "safely. Re-run training to write a versioned checkpoint."
+        )
+
+    # Validate before instantiating anything: a bad block_size or an
+    # embed_dim/num_heads mismatch should fail with a clear message here.
+    config = validate_config(payload["config"])
+    tokenizer = CharTokenizer.from_chars(payload["chars"])
+    if tokenizer.vocab_size != config["vocab_size"]:
+        raise ValueError(
+            f"checkpoint vocabulary size ({tokenizer.vocab_size}) does not match "
+            f"the recorded config vocab_size ({config['vocab_size']})"
+        )
+
+    model = MiniGPT(**config)
+    state = payload["model"]
+    try:
+        # Strict by default: any missing/unexpected tensor is a real problem.
+        model.load_state_dict(state, strict=True)
+    except RuntimeError:
+        if not allow_partial:
+            raise
+        # Manual opt-in: keep only tensors whose names and shapes match, and
+        # report exactly how much of the model was actually restored.
+        model_state = model.state_dict()
+        filtered = {
+            key: value
+            for key, value in state.items()
+            if key in model_state and value.shape == model_state[key].shape
+        }
+        print(
+            f"[WARN] partial load: {len(filtered)}/{len(model_state)} tensors "
+            f"restored from {path}"
+        )
+        model_state.update(filtered)
+        model.load_state_dict(model_state)
+
+    return model.to(device), tokenizer
+
+
+@torch.no_grad()
+def estimate_loss(model, data, block_size, batch_size, device=None, iters=20):
+    """
+    Average cross-entropy over `iters` random batches, without gradients.
+
+    This is the validation measurement used by train(): because it is decorated
+    with @torch.no_grad() and switches to eval() mode, it builds no autograd
+    graph and leaves no submodule in training mode. The model's previous mode is
+    restored before returning.
+
+    Args:
+        model: MiniGPT instance (must already be on `device`)
+        data: 1D LongTensor of held-out tokens (longer than block_size)
+        block_size, batch_size: same meaning as in train()/get_batch()
+        device: defaults to the model's device
+        iters: number of random batches to average over (more = less noise)
+
+    Returns:
+        float: mean loss over the sampled batches, in nats per character
+    """
+    if device is None:
+        device = next(model.parameters()).device
+
+    # Remember the mode so the caller's training loop is not disturbed.
+    was_training = model.training
+    model.eval()
+
+    losses = torch.zeros(iters)
+    for i in range(iters):
+        x, y = get_batch(data, block_size, batch_size, device=device)
+        logits = model(x)
+        # Same flattening as the training loss: every position is a separate
+        # next-token classification problem.
+        losses[i] = F.cross_entropy(
+            logits.view(-1, logits.size(-1)),
+            y.view(-1),
+        ).item()
+
+    if was_training:
+        model.train()
+
+    return losses.mean().item()
+
+
+# ---------------------------------------------------------
 # TRAINING
 # ---------------------------------------------------------
 
@@ -673,7 +975,7 @@ class MiniGPT(nn.Module):
 # 1. Random sampling:
 #    - Exposes model to different parts of the dataset
 #    - Prevents overfitting to a specific order
-#    - Each epoch sees different sequence combinations
+#    - Each step sees different sequence combinations
 #
 # 2. Multiple predictions per sequence:
 #    - We get block_size predictions from each sequence
@@ -728,51 +1030,62 @@ class MiniGPT(nn.Module):
 #     - Input [50, 60, 70] -> Predict 80 ✓
 #
 # Total: 6 prediction tasks from 2 sequences!
-def get_batch(data, block_size, batch_size):
+def get_batch(data, block_size, batch_size, device=None):
     """
     Sample random batches of sequences for supervised next-token prediction.
-    
+
     This function creates training batches by randomly sampling subsequences
     from the dataset. Each batch contains input sequences (x) and their
     corresponding targets (y), where targets are simply the inputs shifted
     by one position to the right.
-    
+
     This is the core of self-supervised language modeling: the model learns
     to predict the next token given previous tokens, without any labeled data.
-    
+
     Args:
-        data: Tensor of token indices, shape (total_tokens,)
+        data: 1D LongTensor of token indices, shape (total_tokens,)
               The entire dataset encoded as integers
               Example: tensor([5, 12, 7, 3, 8, 19, ...])
-        
+              It must contain at least block_size + 1 tokens.
+
         block_size: Maximum sequence length (context window)
                     How many tokens the model can see at once
                     Example: 128 means model sees up to 128 previous tokens
-        
+
         batch_size: Number of sequences to sample
                     How many independent sequences to process in parallel
                     Example: 32 means we'll create 32 different sequences
-    
+
+        device: Optional torch.device (or string) to move the batches onto.
+                Must match the device the model lives on. When omitted the
+                batches stay on the device `data` is already on.
+
     Returns:
         x: Input sequences, shape (batch_size, block_size)
            The context tokens that the model will use for prediction
-        
+
         y: Target sequences, shape (batch_size, block_size)
            The tokens that the model should predict (x shifted by 1)
-    
+
+        Both are LongTensors on `device` (when given), ready for the model.
+
+    Raises:
+        ValueError: if block_size or batch_size is < 1, or if the dataset is not
+                    longer than block_size (no valid window exists).
+
     Example:
         If data = [1, 2, 3, 4, 5, 6, 7, 8, 9] and block_size = 4:
-        
+
         One possible sample starting at index 2:
             x = [3, 4, 5, 6]  (indices 2:6)
             y = [4, 5, 6, 7]  (indices 3:7)
-        
+
         The model learns:
             - Given [3], predict 4
             - Given [3, 4], predict 5
             - Given [3, 4, 5], predict 6
             - Given [3, 4, 5, 6], predict 7
-    
+
     Training objective:
         At each position t in the sequence, the model predicts token y[t]
         based on all previous tokens x[0:t+1]. This creates multiple training
@@ -780,22 +1093,32 @@ def get_batch(data, block_size, batch_size):
     """
     
     # === STEP 1: SAMPLE RANDOM STARTING POSITIONS ===
-    
-    # Generate random starting indices for each sequence in the batch
-    # 
-    # Range: [0, len(data) - block_size - 1]
-    # - We need block_size tokens for x
-    # - We need 1 more token for y (the target after the last x token)
-    # - So we need at least block_size + 1 tokens available
-    # 
-    # Example: If data has 1000 tokens and block_size=128
-    #   ix could be [42, 356, 721, 89, ...] (batch_size random numbers)
-    #   Each number is a valid starting position where we can extract
-    #   128 tokens for x and 128 tokens for y
+
+    # Reject inputs that cannot produce a valid window. A start index i is valid
+    # when both slices hold exactly block_size elements:
+    #   x = data[i : i + block_size]
+    #   y = data[i + 1 : i + block_size + 1]
+    # which requires i + block_size + 1 <= len(data).
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if len(data) <= block_size:
+        raise ValueError(
+            f"dataset too small: {len(data)} tokens, needs more than "
+            f"block_size={block_size}"
+        )
+
+    # Valid starts are [0, len(data) - block_size - 1], inclusive.
+    # torch.randint's upper bound is EXCLUSIVE, so passing
+    # (len(data) - block_size) yields exactly that range. Subtracting one more
+    # would never sample the final window, and would break the smallest legal
+    # dataset (len(data) == block_size + 1, whose only start index is 0).
+    #
+    # Example: 1000 tokens, block_size=128 -> start indices 0..871.
     ix = torch.randint(
-        0,                              # Minimum starting position
-        len(data) - block_size - 1,    # Maximum starting position
-        (batch_size,)                   # Number of random positions to generate
+        len(data) - block_size,   # exclusive bound -> max start len(data)-b-1
+        (batch_size,),            # Number of random positions to generate
     )
     
     # === STEP 2: EXTRACT INPUT SEQUENCES (X) ===
@@ -832,7 +1155,11 @@ def get_batch(data, block_size, batch_size):
     # 
     # Result shape: (batch_size, block_size)
     y = torch.stack([data[i+1:i+block_size+1] for i in ix])
-    
+
+    if device is not None:
+        x = x.to(device)
+        y = y.to(device)
+
     return x, y
 
 
@@ -871,16 +1198,19 @@ def get_batch(data, block_size, batch_size):
 # Good signs:
 # - Loss steadily decreases
 # - No sudden spikes or instability
-# - Training loss and validation loss track together
+# - Training loss and validation loss track together. train() prints both when
+#   val_data is supplied, and main() holds out --val_fraction for exactly this.
 #
 # Warning signs:
 # - Loss increases or oscillates wildly -> learning rate too high
 # - Loss plateaus immediately -> learning rate too low
-# - Loss becomes NaN -> gradient explosion (need gradient clipping)
-# - Training loss << validation loss -> overfitting
+# - Loss becomes NaN -> gradient explosion. train() clips gradients by default
+#   (grad_clip=1.0 / --grad_clip); if it still diverges, lower the LR.
+# - Training loss << validation loss -> overfitting: add data or shrink the
+#   model, do not just train longer.
 #
 # Typical loss values (character-level):
-# - Start: ~4.5 (random guessing for 100-char vocab)
+# - Start: ~ln(vocab_size), i.e. random guessing (~3.2 for the 25-char fallback)
 # - After 100 steps: ~3.0-3.5
 # - After 1000 steps: ~2.0-2.5
 # - Well-trained: ~1.5-2.0
@@ -904,13 +1234,38 @@ def get_batch(data, block_size, batch_size):
 # Training steps:
 # - Too few: Underfitting, model hasn't learned enough
 # - Too many: Overfitting, model memorizes training data
-# - Tip: Monitor validation loss, stop when it stops improving
+# - Tip: Watch the reported "val loss"; stop when it stops improving
 #
 # Block size:
 # - Larger: More context, better long-range predictions
 # - Smaller: Faster training, less memory
 # - Tip: Match to your typical sequence lengths
-def train(model, data, steps, block_size, batch_size, lr, eval_interval):
+#
+# Validation split (--val_fraction):
+# - 0.05-0.1 is usually enough of a signal; the split must be longer than
+#   block_size or no validation batch can be sampled
+# - Without a held-out split you cannot distinguish learning from memorising
+#
+# Gradient clipping (--grad_clip):
+# - 1.0 is a safe transformer default; 0 disables clipping
+# - Clipping is a safety net, not a fix for an over-large learning rate
+#
+# Seed (--seed):
+# - Fixes torch.manual_seed, making batch sampling and sampling repeatable
+# - Some CUDA kernels are still non-deterministic, so GPU runs may vary slightly
+def train(
+    model,
+    data,
+    steps,
+    block_size,
+    batch_size,
+    lr,
+    eval_interval,
+    val_data=None,
+    grad_clip=1.0,
+    device=None,
+    log=print,
+):
     """
     Train the language model using next-token prediction.
     
@@ -919,17 +1274,20 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
     next token given previous tokens.
     
     Training process:
-        1. Sample a batch of sequences from the data
+        1. Sample a batch of sequences from the data (see get_batch)
         2. Forward pass: compute predictions (logits)
         3. Compute loss: compare predictions to actual next tokens
         4. Backward pass: compute gradients
-        5. Update weights: adjust parameters to reduce loss
-        6. Repeat for specified number of steps
-    
+        5. Clip gradients to `grad_clip` so updates stay bounded
+        6. Update weights: adjust parameters to reduce loss
+        7. Every `eval_interval` steps (and always on the last step) report the
+           training loss, plus the validation loss when `val_data` is given
+        8. Repeat until `steps` batches have been processed
+
     Args:
         model: The MiniGPT model to train
-        data: Tensor of encoded tokens, shape (total_tokens,)
-              The complete dataset as a 1D tensor of integer token IDs
+        data: 1D LongTensor of encoded tokens, shape (train_tokens,)
+              The complete (training) dataset as integer token IDs
         steps: Number of training iterations (batches to process)
                More steps = more training, but takes longer
         block_size: Sequence length (context window)
@@ -939,21 +1297,29 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
         lr: Learning rate for the optimizer
             Controls how much to adjust weights each step
             Typical values: 1e-4 to 1e-3
-        eval_interval: How often to print loss (in steps)
-                       Example: 50 means print every 50 steps
-    
+        eval_interval: How often to report loss (in steps)
+                       Example: 50 means report every 50 steps.
+                       The final step is always reported.
+        val_data: Optional held-out tensor. When given, the validation loss is
+                  estimated without gradients (estimate_loss) and reported next
+                  to the training loss, which is how overfitting shows up.
+        grad_clip: Max gradient norm. 0 disables clipping.
+        device: Optional device for batches; defaults to the model's device.
+        log: Callable used to report progress (default: print).
+
     Side effects:
         - Modifies model parameters in-place
-        - Saves trained model to "minilm.pt" file
-        - Prints training progress to console
-    
+        - Leaves the model in training mode
+        - Reports progress via `log`
+        - Touches no files: saving is done by save_checkpoint() in main(), so
+          the model config and vocabulary are stored alongside the weights
+
     Note:
-        This is a simplified training loop. Production code would add:
-        - Validation set evaluation
-        - Learning rate scheduling
-        - Gradient clipping
+        This is a simplified training loop. Production code would also add:
+        - Learning rate scheduling / warmup
         - Early stopping
-        - Checkpointing best models
+        - Checkpointing the best validation model
+        - Gradient accumulation for large effective batch sizes
     """
     
     # === SETUP: INITIALIZE OPTIMIZER ===
@@ -973,15 +1339,20 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
     # (embeddings, attention layers, MLPs, etc.)
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
     
-    # Set model to training mode
-    # This enables:
-    # - Dropout (if we had any)
-    # - Batch normalization training behavior
-    # - Gradient computation for all parameters
-    # 
-    # Important: Always call model.train() before training
-    # and model.eval() before inference/validation
+    # Set model to training mode.
+    # This selects the *training* behaviour of dropout / batch-norm submodules.
+    # MiniGPT has neither, but calling it keeps the loop correct if you add
+    # them. It does NOT enable gradient tracking: autograd is on by default and
+    # is only disabled inside @torch.no_grad() functions.
+    #
+    # estimate_loss() flips to eval() itself and restores train() afterwards.
     model.train()
+
+    # Resolve the device from the model so get_batch() produces batches there
+    # (the CLI has usually moved the model already; this keeps direct calls
+    # correct as well).
+    if device is None:
+        device = next(model.parameters()).device
 
     # === TRAINING LOOP ===
     
@@ -996,7 +1367,7 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
         # Example: batch_size=32, block_size=128
         #   x: (32, 128) - 32 sequences of 128 tokens each
         #   y: (32, 128) - the next token for each position
-        x, y = get_batch(data, block_size, batch_size)
+        x, y = get_batch(data, block_size, batch_size, device=device)
         
         # === STEP 2: FORWARD PASS ===
         
@@ -1062,6 +1433,11 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
         # After this call, every parameter has a .grad attribute
         # containing its gradient
         loss.backward()
+
+        # Gradient clipping keeps updates bounded; without it a single bad
+        # batch can send the loss to NaN (see the monitoring notes above).
+        if grad_clip:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         
         # === STEP 5: UPDATE WEIGHTS ===
         
@@ -1076,34 +1452,27 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
         opt.step()
         
         # === STEP 6: LOGGING ===
-        
-        # Periodically print training progress
-        # eval_interval controls how often we report
-        # 
-        # Example: eval_interval=50 means print every 50 steps
-        # 
-        # .item() extracts the loss value as a Python float
-        # (without this, loss is a tensor which retains computation graph)
-        if step % eval_interval == 0:
-            print(f"[step {step}] loss = {loss.item():.4f}")
+
+        # Report at step 0, every eval_interval steps, and always on the final
+        # step, so even very short runs print something useful.
+        #
+        # With a validation split, estimate_loss() briefly switches the model to
+        # eval mode (no gradients) and restores training mode afterwards.
+        #
+        # .item() extracts the loss as a Python float; keeping the tensor would
+        # retain the whole autograd graph in memory.
+        if step % eval_interval == 0 or step == steps - 1:
+            message = f"[step {step}] loss = {loss.item():.4f}"
+            if val_data is not None:
+                val_loss = estimate_loss(
+                    model, val_data, block_size, batch_size, device=device
+                )
+                message += f" | val loss = {val_loss:.4f}"
+            log(message)
     
-    # === SAVE TRAINED MODEL ===
-    
-    # Save the model's learned parameters to disk
-    # 
-    # state_dict() returns a dictionary containing all parameters:
-    # {
-    #   'token_emb.weight': tensor(...),
-    #   'layers.0.attn.query.weight': tensor(...),
-    #   ...
-    # }
-    # 
-    # This saves only the weights, not the model architecture
-    # To load later, you need to:
-    # 1. Create a model with the same architecture
-    # 2. Load the weights: model.load_state_dict(torch.load("minilm.pt"))
-    torch.save(model.state_dict(), "minilm.pt")
-    print("\n[INFO] Model saved to minilm.pt\n")
+    # Checkpointing is handled by save_checkpoint() in main(), so the model
+    # config and character vocabulary travel with the weights. Keeping train()
+    # free of file I/O also makes it safe to call from tests and notebooks.
 
 
 # ---------------------------------------------------------
@@ -1114,13 +1483,13 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
 
 # === UNDERSTANDING GENERATION PARAMETERS ===
 #
-# Temperature effects:
-# 
-# Temperature = 0.1 (very low):
+# Temperature effects (logits are divided by temperature before softmax):
+#
+# Temperature = 0 (greedy):
 #   "The cat sat on the mat. The cat sat on the mat. The cat..."
-#   - Very repetitive
-#   - Always picks most likely token
-#   - Boring but grammatically correct
+#   - Implemented as argmax BEFORE any division, so it cannot produce inf/nan
+#   - Most deterministic, most repetitive
+#   - Useful for checking whether the model learned anything at all
 #
 # Temperature = 0.7 (low):
 #   "The cat sat on the mat and looked around curiously."
@@ -1144,13 +1513,16 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
 #   - Often incoherent
 #   - Too random to be useful
 #   - May break grammar entirely
+#
+# Negative temperatures are rejected up front: they would invert the
+# distribution and trip multinomial's probability checks.
 
 
 # === TOP-K SAMPLING EFFECTS ===
 #
 # Top-k = 1:
 #   Always picks the most likely token (greedy decoding)
-#   Equivalent to temperature = 0
+#   Same output as temperature = 0
 #   Most deterministic, most repetitive
 #
 # Top-k = 10:
@@ -1167,10 +1539,14 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
 #   More creative but riskier
 #   May include unlikely words
 #
-# Top-k = None:
-#   All tokens considered (even very unlikely ones)
-#   Can produce rare words or typos
-#   Often too unpredictable
+# Top-k = 0 or None:
+#   Filtering disabled: every token stays a candidate
+#   Usually too unpredictable for character-level models
+#
+# k is clamped to vocab_size before torch.topk(), because topk() raises when k
+# is larger than the vocabulary. Character-level models hit this easily: the
+# offline fallback corpus has only ~25 distinct characters, so the default
+# top_k=50 would otherwise crash the documented quick-start command.
 
 
 # === COMBINING TEMPERATURE AND TOP-K ===
@@ -1197,9 +1573,12 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
 # Generation is slower than training per token because:
 # 1. Sequential process (can't parallelize across tokens)
 # 2. Each token requires a full forward pass
-# 3. Context window grows with each token (until it hits block_size)
+# 3. The whole context window is re-encoded every step (no KV-cache)
 #
-# Optimization strategies:
+# generate() is decorated with @torch.no_grad(), so no autograd graph is built
+# and memory stays flat. model.eval() alone would NOT achieve that.
+#
+# Optimization strategies (deliberately not implemented here):
 # 1. Use smaller models for faster generation
 # 2. Reduce block_size if you don't need long context
 # 3. Use caching (KV-cache) to avoid recomputing attention for old tokens
@@ -1210,6 +1589,7 @@ def train(model, data, steps, block_size, batch_size, lr, eval_interval):
 # - Small model (2 layers, 128 dim): ~50 tokens/second
 # - Medium model (6 layers, 256 dim): ~20 tokens/second
 # - Large model (12 layers, 512 dim): ~5 tokens/second
+@torch.no_grad()
 def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_k=50):
     """
     Generate text autoregressively by predicting one token at a time.
@@ -1219,80 +1599,109 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
     and uses the extended sequence to predict the next token, and so on.
     
     Generation process:
-        1. Encode the prompt into tokens
-        2. Feed tokens through the model to get next-token predictions
-        3. Sample a token from the probability distribution
-        4. Append the sampled token to the sequence
-        5. Repeat steps 2-4 until we've generated max_new_tokens
-        6. Decode the token sequence back to text
-    
+        1. Encode the prompt into tokens (characters outside the vocabulary are
+           dropped; an empty result is an error)
+        2. Feed the last block_size tokens through the model
+        3. Take the logits for the final position
+        4. Greedy-pick (temperature == 0) or top-k sample (temperature > 0)
+        5. Append the token and repeat until max_new_tokens
+        6. Decode the whole sequence (prompt + generated) back to text
+
     Args:
-        model: The trained MiniGPT model
-        tokenizer: CharTokenizer for encoding/decoding text
+        model: The trained MiniGPT model (any device)
+        tokenizer: CharTokenizer for encoding/decoding text. It must be the one
+                   the model was trained with; checkpoints store it.
         prompt: Starting text to condition generation
                 Example: "Once upon a time"
         max_new_tokens: Number of tokens to generate (default: 200)
                         Longer = more text but slower
         temperature: Sampling temperature (default: 1.0)
+                     - 0.0: Greedy decoding (always pick the most likely
+                       token). Handled as argmax, never as a division, so it
+                       cannot produce inf/nan and is fully deterministic.
                      - Higher (e.g., 1.5): More random, creative, diverse
                      - Lower (e.g., 0.5): More deterministic, focused, repetitive
-                     - 0.0: Greedy decoding (always pick most likely token)
+                     - Negative: rejected with ValueError
         top_k: Number of top tokens to consider (default: 50)
                Restricts sampling to the k most likely tokens
                - Higher: More diversity
                - Lower: More conservative
-               - None: Consider all tokens (can produce nonsense)
-    
+               - 0 or None: All tokens considered (can produce nonsense)
+               - Values above vocab_size are clamped, so small character-level
+                 vocabularies do not raise inside torch.topk
+
     Returns:
-        Generated text as a string (prompt + generated tokens)
-    
+        Generated text as a string (prompt + generated tokens), decoded with the
+        supplied tokenizer.
+
+    Raises:
+        ValueError: for a negative temperature or top_k, or for a prompt that
+                    contains no character from the model vocabulary.
+
+    Notes:
+        - Runs under @torch.no_grad(): no autograd graph, much less memory.
+        - Leaves the model in eval() mode (this function is inference-only).
+        - No KV-cache: every step re-encodes the whole context window.
+        - Sampling is stochastic unless temperature == 0; use --seed (main) or
+          torch.manual_seed for repeatable runs.
+        - Only greedy and top-k sampling are implemented. Other strategies you
+          could add: nucleus (top-p) sampling, beam search, contrastive search
+          and repetition penalties.
+
     Example:
         model = MiniGPT(...)
         tokenizer = CharTokenizer(data)
-        
+
         # Conservative generation
         text = generate(model, tokenizer, "Hello", temperature=0.7, top_k=20)
-        
+
         # Creative generation
         text = generate(model, tokenizer, "Hello", temperature=1.2, top_k=100)
-    
-    Note:
-        This is a simple sampling strategy. Advanced methods include:
-        - Nucleus (top-p) sampling
-        - Beam search
-        - Contrastive search
-        - Repetition penalties
     """
     
     # === SETUP: PREPARE FOR GENERATION ===
     
-    # Set model to evaluation mode
-    # This disables:
-    # - Dropout (if we had any)
-    # - Batch normalization training behavior
-    # - Gradient computation (saves memory)
-    # 
-    # Always use model.eval() during inference!
+    # Set model to evaluation mode: this switches dropout / batch-norm layers to
+    # inference behaviour. It does NOT disable autograd -- that is what the
+    # @torch.no_grad() decorator on this function is for.
     model.eval()
+
+    # Validate the knobs before touching the model, so mistakes fail loudly.
+    # temperature < 0 would invert the distribution; top_k < 0 is meaningless.
+    if temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if top_k is not None and top_k < 0:
+        raise ValueError(f"top_k must be >= 0 or None, got {top_k}")
     
-    # Encode the prompt into token indices
-    # 
+    # Encode the prompt into token indices.
+    #
     # Example: prompt = "Hello"
     # If tokenizer maps: H->5, e->12, l->7, o->3
     # tokenizer.encode("Hello") -> [5, 12, 7, 7, 3]
-    # 
-    # Wrap in list and convert to tensor: [[5, 12, 7, 7, 3]]
+    #
     # Shape: (1, prompt_length) - batch_size=1, sequence_length=len(prompt)
-    idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long)
+    # dtype must be long (nn.Embedding needs integer indices) and the tensor must
+    # live on the same device as the model.
+    device = next(model.parameters()).device
+    prompt_ids = tokenizer.encode(prompt)
+
+    # encode() silently drops unknown characters, so a prompt can encode to an
+    # empty list. Feeding a (1, 0) tensor would make logits[:, -1, :] fail with a
+    # confusing IndexError, so fail early with an actionable message instead.
+    if not prompt_ids:
+        raise ValueError(
+            f"prompt {prompt!r} contains no characters from the model vocabulary"
+        )
+    idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     
     # === AUTOREGRESSIVE GENERATION LOOP ===
     
     # Generate one token at a time
     # Each iteration:
-    # 1. Model predicts next token distribution
-    # 2. We sample one token from that distribution
+    # 1. Model predicts the next-token distribution from the last block_size tokens
+    # 2. We pick a token: argmax if temperature == 0, otherwise a top-k sample
     # 3. Append it to our sequence
-    # 4. Use extended sequence for next prediction
+    # 4. Use the extended sequence for the next prediction
     for _ in range(max_new_tokens):
         
         # === STEP 1: PREPARE INPUT (CONTEXT WINDOW) ===
@@ -1319,16 +1728,26 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
         # [:, -1, :] extracts the last position's logits
         # Result: (1, vocab_size) - scores for each possible next token
         # 
-        # Temperature scaling:
-        # - Dividing by temperature adjusts the distribution's "sharpness"
+        # Temperature scaling (only reached when temperature > 0):
+        # - Dividing logits by temperature adjusts the distribution's sharpness
         # - temp > 1: Flatter distribution (more random sampling)
         # - temp < 1: Sharper distribution (more deterministic sampling)
-        # - temp = 1: Use original distribution
-        # 
+        # - temp = 1: Use the original distribution
+        #
         # Example: Original logits = [2.0, 1.0, 0.5]
         #   temp=0.5: [4.0, 2.0, 1.0] -> sharper (picks first more often)
         #   temp=2.0: [1.0, 0.5, 0.25] -> flatter (more random)
-        logits = model(idx_cond)[:, -1, :] / temperature  # (1, vocab_size)
+        logits = model(idx_cond)[:, -1, :]  # (1, vocab_size)
+
+        # temperature == 0 means greedy decoding: dividing by zero would give
+        # inf/nan, so take the argmax and skip scaling, top-k and sampling
+        # entirely. That also makes greedy output fully deterministic.
+        if temperature == 0:
+            next_id = torch.argmax(logits, dim=-1, keepdim=True)
+            idx = torch.cat([idx, next_id], dim=1)
+            continue
+
+        logits = logits / temperature
         
         # === STEP 3: APPLY TOP-K FILTERING ===
         
@@ -1336,6 +1755,10 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
         # This prevents the model from sampling very unlikely tokens
         # (which often produce nonsense or break the flow)
         if top_k:
+            # topk() raises when k exceeds the vocabulary, which is easy to hit
+            # with small character-level vocabularies (the offline fallback has
+            # ~25 characters). Clamping makes --top_k 50 safe for any model.
+            top_k = min(top_k, logits.size(-1))
             # Get the top k logits and their values
             # v: (1, top_k) - the k highest logit values
             # _: indices (we don't need them)
@@ -1414,12 +1837,29 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
 # ---------------------------------------------------------
 # MAIN CLI
 # ---------------------------------------------------------
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+# Flow:
+#   --train              : load corpus -> tokenizer + config -> train ->
+#                          save_checkpoint
+#   --train --generate   : ... then sample from the in-memory model
+#   --generate           : load_checkpoint (architecture and vocabulary come
+#                          from the file) -> sample; no dataset, no network
+#
+# Failures exit via SystemExit with a non-zero status so shells and CI can see
+# them. All randomness is seeded from --seed.
+def parse_args(argv=None):
+    """
+    Define the CLI and parse `argv` (defaults to sys.argv[1:]).
+
+    Kept separate from main() so tests can build argument lists without
+    spawning a subprocess.
+    """
+    parser = argparse.ArgumentParser(
+        description="MiniLM: an educational character-level GPT."
+    )
 
     # Task choice
-    parser.add_argument("--train", action="store_true")
-    parser.add_argument("--generate", action="store_true")
+    parser.add_argument("--train", action="store_true", help="run the training loop")
+    parser.add_argument("--generate", action="store_true", help="generate text")
     parser.add_argument("--prompt", type=str, default="Hello:")
 
     # Training hyperparameters (with defaults)
@@ -1432,16 +1872,122 @@ if __name__ == "__main__":
     parser.add_argument("--learning_rate", type=float, default=3e-4)
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--eval_interval", type=int, default=50)
+    parser.add_argument(
+        "--val_fraction",
+        type=float,
+        default=0.1,
+        help="fraction of the corpus held out for validation",
+    )
+    parser.add_argument(
+        "--grad_clip",
+        type=float,
+        default=1.0,
+        help="max gradient norm (0 disables clipping)",
+    )
 
-    args = parser.parse_args()
+    # Generation hyperparameters
+    parser.add_argument(
+        "--max_new_tokens", type=int, default=200, help="tokens to sample"
+    )
+    parser.add_argument(
+        "--temperature", type=float, default=1.0, help="0 means greedy decoding"
+    )
+    parser.add_argument(
+        "--top_k", type=int, default=50, help="0 disables top-k filtering"
+    )
 
-    # Load dataset
+    # Bookkeeping
+    parser.add_argument(
+        "--checkpoint", type=str, default="minilm.pt", help="checkpoint file path"
+    )
+    parser.add_argument(
+        "--allow_partial",
+        action="store_true",
+        help="tolerate missing/unexpected tensors when loading a checkpoint",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="auto, cpu, cuda, cuda:0, mps, ...",
+    )
+    parser.add_argument("--seed", type=int, default=0)
+
+    return parser.parse_args(argv)
+
+
+def resolve_device(name):
+    """
+    Turn a --device string into a torch.device, validating availability.
+
+    "auto" picks CUDA, then Apple MPS, then CPU. An explicit "cuda" (or
+    "cuda:N") on a machine without CUDA is a hard error instead of silently
+    falling back to CPU, which used to make GPU runs look mysteriously slow.
+    """
+    if name == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    device = torch.device(name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise SystemExit(f"[ERROR] --device {name} requested but CUDA is unavailable")
+    return device
+
+
+def _generate_and_print(model, tokenizer, args):
+    """Run generate() with the CLI's sampling settings and print the result."""
+    print("\n=== GENERATED TEXT ===\n")
+    print(
+        generate(
+            model,
+            tokenizer,
+            args.prompt,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+        )
+    )
+
+
+def main(argv=None):
+    """
+    Entry point. Returns a process exit code (0 on success).
+
+    Kept as a function rather than top-level code so tests can call it with an
+    explicit argument list.
+    """
+    args = parse_args(argv)
+
+    if not (args.train or args.generate):
+        raise SystemExit("[ERROR] choose --train and/or --generate")
+
+    device = resolve_device(args.device)
+    torch.manual_seed(args.seed)
+    print(f"[INFO] Using device: {device}")
+
+    # ---- generation only: the checkpoint carries config + vocabulary ----
+    if args.generate and not args.train:
+        try:
+            model, tokenizer = load_checkpoint(
+                args.checkpoint, device=device, allow_partial=args.allow_partial
+            )
+        except Exception as exc:
+            raise SystemExit(
+                f"[ERROR] Unable to load checkpoint {args.checkpoint!r}: {exc}"
+            )
+        _generate_and_print(model, tokenizer, args)
+        return 0
+
+    # ---- training (and optionally generation with the fresh model) ----
+    # Only this path needs the corpus. The checkpoint written below embeds the
+    # tokenizer, so later --generate runs are self-contained.
     text = load_wikitext("train")
     tokenizer = CharTokenizer(text)
-    data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
-
-    # Initialize model with configurable hyperparameters
-    model = MiniGPT(
+    config = make_config(
         vocab_size=tokenizer.vocab_size,
         embed_dim=args.embed_dim,
         num_heads=args.num_heads,
@@ -1449,66 +1995,43 @@ if __name__ == "__main__":
         mlp_ratio=args.mlp_ratio,
         block_size=args.block_size,
     )
+    model = build_model(config, device=device)
 
-    # TRAIN
-    if args.train:
-        train(
-            model,
-            data,
-            steps=args.steps,
-            block_size=args.block_size,
-            batch_size=args.batch_size,
-            lr=args.learning_rate,
-            eval_interval=args.eval_interval,
+    data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+
+    # Hold out a tail split for validation. A validation window needs more than
+    # block_size tokens; when the corpus is too small we warn and train without
+    # validation rather than silently reporting training loss as if it were val.
+    n_train = int(len(data) * (1.0 - args.val_fraction))
+    train_data, val_data = data[:n_train], data[n_train:]
+
+    if len(train_data) <= args.block_size:
+        raise SystemExit(
+            f"[ERROR] corpus too small: {len(train_data)} training tokens, "
+            f"block_size={args.block_size}"
         )
+    if len(val_data) <= args.block_size:
+        print("[WARN] validation split is too small; reporting training loss only.")
+        val_data = None
 
-    # GENERATE
+    train(
+        model,
+        train_data,
+        steps=args.steps,
+        block_size=args.block_size,
+        batch_size=args.batch_size,
+        lr=args.learning_rate,
+        eval_interval=args.eval_interval,
+        val_data=val_data,
+        grad_clip=args.grad_clip,
+        device=device,
+    )
+    save_checkpoint(args.checkpoint, model, tokenizer, config)
+
     if args.generate:
-        try:
-            # Robust checkpoint loader:
-            # - Strips `module.` prefix saved by DataParallel
-            # - Filters tensors to only those whose shapes match the current model
-            # - Prints diagnostics so you can detect hyperparameter/vocab mismatches
-            # This prevents size mismatch errors when loading checkpoints created
-            # with a different architecture or training wrapper.
-            # Use this for safe partial loads; for full loads, recreate the model
-            # with the exact hyperparameters used at save time.
-            # Load checkpoint and normalize keys (handle DataParallel prefix)
-            state = torch.load("minilm.pt", map_location="cpu")
-            if isinstance(state, dict) and any(k.startswith("module.") for k in state.keys()):
-                state = {k.replace("module.", ""): v for k, v in state.items()}
+        _generate_and_print(model, tokenizer, args)
+    return 0
 
-            model_state = model.state_dict()
 
-            # Keep only tensors that both exist in the model and match shape
-            filtered_state = {}
-            for k, v in state.items():
-                if k in model_state and v.size() == model_state[k].size():
-                    filtered_state[k] = v
-
-            loaded_keys = set(filtered_state.keys())
-            ckpt_keys = set(state.keys())
-            model_keys = set(model_state.keys())
-
-            print(f"[INFO] checkpoint keys: {len(ckpt_keys)}")
-            print(f"[INFO] model keys: {len(model_keys)}")
-            print(f"[INFO] loaded matching keys: {len(loaded_keys)}")
-
-            missing_keys = model_keys - loaded_keys
-            unexpected_keys = ckpt_keys - model_keys
-            if missing_keys:
-                print(f"[WARN] {len(missing_keys)} model parameters were not found in the checkpoint; they will keep their initialized values.")
-            if unexpected_keys:
-                print(f"[WARN] {len(unexpected_keys)} unexpected keys were present in the checkpoint.")
-
-            # Update model state with matching tensors and load
-            model_state.update(filtered_state)
-            model.load_state_dict(model_state)
-            print(f"[INFO] Loaded {len(loaded_keys)} tensors from minilm.pt (partial load allowed).")
-
-        except Exception as e:
-            print(f"[ERROR] Unable to load model: {e}")
-
-        out = generate(model, tokenizer, args.prompt)
-        print("\n=== GENERATED TEXT ===\n")
-        print(out)
+if __name__ == "__main__":
+    sys.exit(main())

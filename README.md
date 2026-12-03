@@ -1,178 +1,244 @@
-# MiniLM: A Character-Level GPT Implementation
+# MiniLM — a character-level GPT in one readable file
 
-## Overview
+MiniLM is an educational implementation of a GPT-style (decoder-only) transformer
+language model that works at the **character level**. The whole thing lives in
+[`minillm.py`](minillm.py) — tokenizer, model, training loop, generation and CLI —
+so you can read it top to bottom and see how a modern language model is built.
 
-MiniLM is an educational implementation of a GPT-style transformer language model that operates at the character level. This project demonstrates the core concepts of modern large language models in a simplified, transparent codebase that's perfect for learning and experimentation.
+The code is intentionally small, heavily commented and dependency-light. It is
+**not** a production LLM: there is no KV-cache, no mixed precision, no distributed
+training and no tokenizer beyond "one character = one token".
 
-### Project Goals
+---
 
-- **Educational**: Provide a clear, readable implementation of transformer architecture
-- **Configurable**: Enable experimentation with hyperparameters (layers, heads, dimensions)
-- **Self-contained**: Minimal dependencies, runs on CPU or GPU
-- **Practical**: Train on real data (WikiText-2) and generate coherent text
+## Repository layout
 
-## Getting Started
+| Path | What it is |
+| --- | --- |
+| `minillm.py` | Tokenizer, `MiniGPT` model, training loop, sampling, CLI, checkpoint I/O |
+| `tests/test_main.py` | Regression tests for the model, batching, checkpoints and CLI |
+| `requirements.txt` | `torch`, optional `datasets`, `pytest` |
+| `minilm.pt` | Default checkpoint path (created by `--train`, git-ignored) |
 
-### Prerequisites
+---
 
-- Python 3.7 or higher
-- PyTorch
-- HuggingFace Datasets library
-"""README for mini-gpt (educational mini GPT implementation)
-
-This file provides an overview, quick start instructions, and a concise
-explanation of the deep learning concepts used by the project.
-"""
-
-# mini-gpt — Miniature GPT-style Language Model (Educational)
-
-mini-gpt is a compact, educational implementation of a GPT-style (decoder-only) transformer that operates at the character level. The code is intentionally small and readable so you can study the core components of modern neural language models: tokenization, embeddings, causal self-attention, transformer blocks, training loop, and autoregressive generation.
-
-**Repository layout**
-- `minillm.py` — Main script: tokenizer, model, training loop, generation, and the CLI.
-- `minilm.pt` / `tinygpt.pt` — Example model checkpoints (if present).
-- `tests/` — Minimal tests to validate basic script behaviour.
-
-**Goals**
-- Explain a working GPT-style model in a few hundred lines of PyTorch.
-- Provide a configurable experiment harness to change `embed_dim`, `num_layers`, `num_heads`, and other hyperparameters.
-- Be runnable on CPU (small models) or GPU (if available) with minimal dependencies.
-
-**What this project is not**
-- Not a production LLM; it is designed for learning and experimentation.
-- Not optimized for speed or memory (no KV-cache, quantization, or distributed training helpers).
-
-**Quick Start**
-
-Requirements
-- Python 3.8+
-- PyTorch
-- HuggingFace `datasets` (optional; script falls back to small sample text if offline)
-
-Install dependencies
+## Install
 
 ```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+
 pip install -r requirements.txt
-# or, at minimum
-pip install torch datasets
 ```
 
-Train a small model (default configuration)
+If you only need CPU PyTorch (smaller download):
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+`datasets` is optional. Without it (or without network access) the script falls
+back to a tiny built-in sample text and prints a warning — training still runs,
+but the model will only ever learn those few characters.
+
+Python 3.9+ is required (PyTorch 2.x).
+
+---
+
+## Quick start
+
+### Train
 
 ```bash
 python minillm.py --train --steps 500
 ```
 
-Train with custom architecture
+This downloads WikiText-2, holds out 10% for validation, trains, and writes a
+self-describing checkpoint to `minilm.pt`:
 
-```bash
-python minillm.py --train --steps 1000 --embed_dim 256 --num_layers 4 --num_heads 8 --batch_size 64
+```
+[INFO] Using device: cpu
+[INFO] Loaded WikiText (train) with 10918110 characters.
+[step 0] loss = 3.4211 | val loss = 3.4188
+[step 50] loss = 2.2044 | val loss = 2.1903
+...
+[INFO] Checkpoint saved to minilm.pt
 ```
 
-Generate text from a checkpoint
+Train a bigger model:
 
 ```bash
-python minillm.py --generate --prompt "The quick brown fox"
+python minillm.py --train --steps 1000 \
+    --embed_dim 256 --num_layers 4 --num_heads 8 --batch_size 64
 ```
 
-If you saved a model to `minilm.pt` with different hyperparameters, create the same model configuration on load (same `embed_dim`, `num_layers`, `num_heads`, `block_size`, `vocab_size`), otherwise you will see size mismatch errors. The script contains a robust loader that helps detect and partially load matching tensors — see "Troubleshooting" below.
+### Generate
 
-CLI flags (important ones)
-- `--train`: run training loop and save `minilm.pt` when finished
-- `--generate`: load `minilm.pt` (if present) and generate text from `--prompt`
-- `--prompt`: text prompt for generation (default: `"Hello:"`)
-- `--batch_size` (default 32)
-- `--block_size` (default 128)
-- `--embed_dim` (default 128)
-- `--num_heads` (default 4)
-- `--num_layers` (default 2)
-- `--mlp_ratio` (default 4)
-- `--learning_rate` (default 3e-4)
-- `--steps` (default 200)
-- `--eval_interval` (default 50)
+```bash
+python minillm.py --generate --prompt "The quick brown fox" --max_new_tokens 300
+```
 
-Design and Implementation Notes
+Generation only needs the checkpoint — the dataset is **not** loaded and the
+network is **not** used, because the checkpoint stores its own architecture and
+character vocabulary.
 
-- Tokenization: character-level `CharTokenizer` built from the training text (no BPE).
-- Model: `MiniGPT` — token + position embeddings, stack of `TransformerBlock` modules with pre-layernorm, and final LM head.
-- Attention: causal multi-head self-attention with a lower-triangular mask.
-- Training: next-token prediction using cross-entropy loss, AdamW optimizer.
+Deterministic (greedy) sampling:
 
-Deep Learning Theory (concise)
+```bash
+python minillm.py --generate --prompt "The" --temperature 0
+```
 
-Transformers
-- Replaced recurrence with attention mechanisms (Vaswani et al., 2017).
-- Self-attention computes pairwise relations between tokens enabling long-range dependencies.
+---
 
-Scaled Dot-Product Attention
-- Compute Q, K, V projections; attention weights = softmax(Q K^T / sqrt(d_k)).
-- `d_k` scaling keeps gradients stable for larger embedding sizes.
+## CLI reference
 
-Multi-Head Attention
-- Multiple attention heads allow the model to attend to different subspaces and types of relationships in parallel.
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--train` | off | Run the training loop and write `--checkpoint` |
+| `--generate` | off | Sample text from `--checkpoint` |
+| `--prompt` | `Hello:` | Conditioning text for generation |
+| `--batch_size` | `32` | Sequences per training step |
+| `--block_size` | `128` | Context window (max sequence length) |
+| `--embed_dim` | `128` | Model width |
+| `--num_heads` | `4` | Attention heads (must divide `embed_dim`) |
+| `--num_layers` | `2` | Transformer blocks |
+| `--mlp_ratio` | `4` | MLP hidden expansion factor |
+| `--learning_rate` | `3e-4` | AdamW learning rate |
+| `--steps` | `200` | Training iterations |
+| `--eval_interval` | `50` | Report train/val loss every N steps |
+| `--val_fraction` | `0.1` | Fraction of the corpus held out for validation |
+| `--grad_clip` | `1.0` | Max gradient norm (`0` disables clipping) |
+| `--max_new_tokens` | `200` | Tokens to sample |
+| `--temperature` | `1.0` | `0` = greedy decoding |
+| `--top_k` | `50` | Keep the k most likely tokens (`0` disables). Clamped to vocab size |
+| `--checkpoint` | `minilm.pt` | Checkpoint file used for both saving and loading |
+| `--allow_partial` | off | Tolerate missing/unexpected tensors when loading |
+| `--device` | `auto` | `auto`, `cpu`, `cuda`, `cuda:0`, `mps`, … |
+| `--seed` | `0` | Seed for `torch.manual_seed` (batch sampling + sampling) |
 
-Causal Masking
-- Ensures autoregressive prediction: each position only attends to itself and previous positions (no peeking into the future).
+`--train --generate` trains and then samples from the model it just trained.
 
-Position Embeddings
-- Adds positional information to token embeddings so the model can utilize order.
-- This code uses learned position embeddings; alternatives include sinusoidal encodings or Rotary embeddings (RoPE).
+---
 
-Training Objective
-- The model is trained to minimize negative log-likelihood / cross-entropy of next-token predictions:
+## Checkpoints
 
-	Loss = -∑ log P(token_t | token_<t)
-
-This is self-supervised; the training data (text) provides the supervision.
-
-Why character-level?
-- Pros: no OOV tokens, simpler tokenizer, great for teaching.
-- Cons: longer sequences per semantic unit, slower to learn some patterns, larger effective context required.
-
-Troubleshooting: model size / shape mismatches
-
-Common cause: saved checkpoint parameters do not match the model you instantiated (different `embed_dim`, `num_layers`, `num_heads`, `block_size`, or `vocab_size`).
-
-The repo's loader in `minillm.py` includes a robust loading routine that:
-- Strips `module.` prefixes from keys (if saved from `DataParallel`).
-- Filters checkpoint tensors to only those whose names and shapes match the model's state dict.
-- Prints diagnostics showing checkpoint keys count, model keys count, loaded keys count, and warnings for missing/unexpected keys.
-
-Recommended workflow to avoid errors:
-1. Save hyperparameters alongside checkpoints (not implemented here by default). Keep a note of the model configuration used to train each checkpoint.
-2. Recreate the exact model when loading: same `embed_dim`, `num_layers`, `num_heads`, `block_size`, and `vocab_size`.
-3. If you intentionally change architecture and want to reuse parts of a checkpoint (e.g., token embeddings), use the robust loader or a custom script to selectively copy matching tensors.
-
-Example diagnostic snippet (already integrated in `minillm.py`):
+`--train` saves a dictionary, not a bare `state_dict`:
 
 ```python
-# Loads checkpoint, strips `module.` prefix, and prints counts for keys/shapes
-state = torch.load("minilm.pt", map_location="cpu")
-# ... filter / compare ...
+{
+    "version": 2,
+    "config": {"vocab_size": 42,      # == len(chars)
+               "embed_dim": 128, "num_heads": 4, "num_layers": 2,
+               "mlp_ratio": 4, "block_size": 128},
+    "chars": ["\n", " ", "!", ...],   # the tokenizer vocabulary
+    "model": {"token_emb.weight": ..., ...},
+}
 ```
 
-Extending and experiments
+Loading therefore rebuilds the exact architecture and vocabulary, and any
+mismatch raises instead of quietly producing garbage. Loading is strict by
+default: `--allow_partial` is only useful for hand-edited files.
 
-- Try increasing `embed_dim`, `num_layers`, and `num_heads` to see quality gains (watch memory).
-- Implement KV-cache to speed up generation (necessary for larger models and longer contexts).
-- Replace character tokenizer with a subword tokenizer (e.g., SentencePiece) to compare training speed and quality.
-- Add checkpointing / resume training and validation evaluation.
+Older `checkpoint.pt` files that contain a bare `state_dict` are **rejected**
+with an explanatory error, because they do not record the config or the
+character→id mapping. Retrain to produce a versioned checkpoint.
 
-Tests
+`torch.load` is called with `weights_only=True`, so checkpoints cannot execute
+arbitrary code.
 
-Run the minimal tests in `tests/` (if present):
+---
+
+## How it works
+
+**Tokenizer (`CharTokenizer`)** — vocabulary is the sorted set of characters in
+the training text. Unknown characters are dropped by default (`encode(..., strict=True)`
+raises); decoding an unknown id raises a clear `ValueError`.
+
+**Model (`MiniGPT`)** — token embeddings + learned position embeddings → N
+pre-norm `TransformerBlock`s → final `LayerNorm` → linear LM head.
+
+**Attention (`SelfAttention`)** — multi-head causal self-attention:
+`softmax(QKᵀ / √d_head)` with a lower-triangular mask, implemented explicitly so
+you can see the mask, the scale factor and the head reshaping.
+
+**Training (`train`)** — random windows sampled by `get_batch`, next-token
+cross-entropy, AdamW, gradient clipping, and periodic validation loss. Batches
+are moved to the model's device automatically.
+
+**Generation (`generate`)** — autoregressive sampling from the last `block_size`
+tokens, with temperature, top-k, and greedy decoding at `temperature=0`. Runs
+under `torch.no_grad()`; no KV-cache (so it is O(T²) per token).
+
+The theory in one paragraph: scaled dot-product attention lets every position
+gather information from earlier positions; multiple heads let it do so in
+several subspaces at once; the causal mask enforces that position *t* only sees
+`0..t`, which makes next-token prediction a valid self-supervised objective; the
+MLP refines each position independently; residual connections and pre-norm
+LayerNorm keep deep stacks trainable. Character-level modelling needs no
+tokenizer training and has no out-of-vocabulary problem, at the cost of long
+sequences and slower learning.
+
+---
+
+## Sampling knobs
+
+| Setting | Effect |
+| --- | --- |
+| `--temperature 0` | Greedy: always the most likely token |
+| `--temperature 0.5` | Focused, repetitive |
+| `--temperature 1.0` | The model's own distribution |
+| `--temperature 1.5` | Creative / incoherent |
+| `--top_k 1` | Equivalent to greedy |
+| `--top_k 50` | Default; reasonable variety |
+| `--top_k 0` | No filtering (small char vocabularies get noisy) |
+
+---
+
+## Tests
 
 ```bash
 pytest -q
 ```
 
-(if `pytest` is not installed: `pip install pytest`)
+The suite covers tokenizer round-trips and OOV handling, batch boundaries
+(including the "dataset exactly one token longer than `block_size`" case), model
+shapes, config validation, checkpoint round-trips and legacy rejection, training
+with validation, and the `top_k`/`temperature=0`/empty-prompt generation
+regressions, plus the CLI end to end. Tests write only to `tmp_path`.
 
-License & Attribution
+---
 
-This is an educational project. Code is free to use for learning and experimentation. See `LICENSE` for details.
+## Troubleshooting
 
-Acknowledgements
+**"dataset too small: N tokens, needs more than block_size=..."**
+Your corpus (often the offline fallback) is shorter than the context window.
+Lower `--block_size` or install `datasets`/get network access.
 
-- Core ideas: Vaswani et al. "Attention Is All You Need" (2017)
-- Dataset example: WikiText-2
+**"prompt ... contains no characters from the model vocabulary"**
+The prompt has no character in common with the training corpus. Use different
+text, or train on data that covers it.
+
+**"No matching distribution found for torch"**
+You are probably on a platform without a default wheel; use the CPU index URL
+shown in *Install*.
+
+**Training loss is NaN**
+Keep `--grad_clip` at its default (1.0) and lower `--learning_rate`.
+
+**Garbage output right after training**
+A few hundred steps at `embed_dim 128` will not produce fluent text. Train
+longer, or enlarge the model, before judging the samples.
+
+**`--generate` on a machine without the training corpus**
+Fine: the checkpoint carries the vocabulary. Only `--train` needs the dataset.
+
+---
+
+## License & acknowledgements
+
+Educational project; see [`LICENSE`](LICENSE) (MIT).
+
+- Vaswani et al., *Attention Is All You Need* (2017)
+- Karpathy's `nanoGPT`, which this is a heavily commented descendant of
+- Dataset: WikiText-2 (`Salesforce/wikitext`)
