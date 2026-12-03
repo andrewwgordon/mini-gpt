@@ -151,33 +151,198 @@ arbitrary code.
 
 ## How it works
 
-**Tokenizer (`CharTokenizer`)** — vocabulary is the sorted set of characters in
-the training text. Unknown characters are dropped by default (`encode(..., strict=True)`
-raises); decoding an unknown id raises a clear `ValueError`.
+The one-sentence version: **MiniLM is an autocomplete engine for characters.**
+You show it some text, it predicts the next character. Do that in a loop and you
+get generated text.
 
-**Model (`MiniGPT`)** — token embeddings + learned position embeddings → N
-pre-norm `TransformerBlock`s → final `LayerNorm` → linear LM head.
+Everything else in `minillm.py` exists to make that prediction good. The file runs
+top to bottom in the same order as the pipeline:
 
-**Attention (`SelfAttention`)** — multi-head causal self-attention:
-`softmax(QKᵀ / √d_head)` with a lower-triangular mask, implemented explicitly so
-you can see the mask, the scale factor and the head reshaping.
+```
+text ──▶ CharTokenizer ──▶ MiniGPT ──▶ logits ──▶ loss ──▶ update weights
+         (chars → ids)      (predict)   (scores)   (feedback)
+```
 
-**Training (`train`)** — random windows sampled by `get_batch`, next-token
-cross-entropy, AdamW, gradient clipping, and periodic validation loss. Batches
-are moved to the model's device automatically.
+### 1. Data loading — the reading material
 
-**Generation (`generate`)** — autoregressive sampling from the last `block_size`
-tokens, with temperature, top-k, and greedy decoding at `temperature=0`. Runs
-under `torch.no_grad()`; no KV-cache (so it is O(T²) per token).
+`load_wikitext()` downloads WikiText-2, a pile of Wikipedia articles. If the
+`datasets` package or the network is missing, it falls back to two sentences of
+sample text — enough to prove the plumbing works, not enough to learn anything.
+Think of it as a cookbook: you need real ingredients before the recipe means
+anything.
 
-The theory in one paragraph: scaled dot-product attention lets every position
-gather information from earlier positions; multiple heads let it do so in
-several subspaces at once; the causal mask enforces that position *t* only sees
-`0..t`, which makes next-token prediction a valid self-supervised objective; the
-MLP refines each position independently; residual connections and pre-norm
-LayerNorm keep deep stacks trainable. Character-level modelling needs no
-tokenizer training and has no out-of-vocabulary problem, at the cost of long
-sequences and slower learning.
+### 2. Tokenizer (`CharTokenizer`) — turning text into numbers
+
+The network only understands numbers, so each character gets an ID. The
+vocabulary is just the **sorted set of characters** found in the corpus, so
+`' '` might be `0`, `'!'` is `1`, and so on. It is like a Scrabble set where every
+tile has a fixed number printed on it:
+
+```python
+encode("hello")  # -> [7, 4, 11, 11, 14]
+decode([7, 4, 11, 11, 14])  # -> "hello"
+```
+
+Because the mapping is arbitrary but fixed, it is saved inside the checkpoint —
+otherwise a future run could not read the model's output. Characters the model
+has never seen are dropped by default; `strict=True` makes that an error instead.
+
+### 3. Embeddings — identity and seat number
+
+An ID alone is meaningless to a neural network, so `MiniGPT` converts it into a
+learned vector (a list of numbers learned during training). Two embeddings are
+added together:
+
+| Embedding | Question it answers | Analogy |
+| --- | --- | --- |
+| **Token embedding** | *What character am I?* | A name tag |
+| **Position embedding** | *Where in the line am I?* | A seat number |
+
+Attention has no built-in sense of order — without the seat number, "dog bites
+man" and "man bites dog" would look identical. Adding the vectors gives each
+token a representation of *who it is and where it sits*.
+
+### 4. Attention (`SelfAttention`) — the group conversation
+
+This is the heart of the transformer, and it is best seen as a Q&A session:
+
+- every token asks a **query** ("what am I looking for?"),
+- every token offers a **key** ("what do I contain?"), and
+- every token carries a **value** ("here is the information I can share").
+
+Comparing a query with every key gives a relevance score, `softmax(QKᵀ / √d)`
+turns the scores into weights that sum to 1, and the output is a weighted blend
+of the values. In plain terms: *each character looks back over the text and
+decides which earlier characters matter right now* — which is how the model
+learns that a `q` is usually followed by a `u`, or that a quote needs closing.
+
+Two details keep it honest:
+
+- **Causal mask** — a lower-triangular mask sets all future positions to `-inf`
+  before the softmax, so nobody can peek at the answer. It is a classroom rule:
+  *you may only talk to people seated to your left.* Without it the model would
+  "predict" the next character by reading it.
+- **Scaling by `√d`** — a volume knob. Without it, dot products grow with the
+  vector size, softmax becomes a hard 0/1 switch, and gradients vanish.
+
+**Multi-head** attention simply runs several of these conversations in parallel
+on slices of the embedding (default: 4 heads over 128 dims = 32 dims each).
+Think of a panel of specialists — one tracks punctuation, one tracks word
+endings, one tracks spacing — whose notes are concatenated and mixed by a final
+linear layer.
+
+### 5. The MLP — private thinking
+
+After the conversation, each position passes through a small feedforward network
+(`Linear → ReLU → Linear`, hidden size `mlp_ratio × dim`).
+
+If attention is *talking to neighbours*, the MLP is *thinking alone*: the same
+network is applied to each token independently, with no new information from
+anyone else. The 4× expansion is like spreading your notes out on a bigger table
+before condensing them back into a summary.
+
+### 6. Residuals and LayerNorm — the safety rails
+
+Each block wraps both parts in two cheap tricks:
+
+```python
+x = x + attention(norm(x))   # keep the original, add the edit
+x = x + mlp(norm(x))
+```
+
+- **Residual connection** — the `+ x` is *track changes* in a document: the
+  original draft always survives, and the layer only contributes a correction.
+  It also gives gradients a direct path backwards, which is what makes many
+  stacked layers trainable at all.
+- **LayerNorm (pre-norm)** — a volume leveler that rescales activations to a
+  stable range before every sublayer, so no layer's output can drown out the
+  rest. Normalizing *before* the sublayer is the more forgiving of the two
+  orderings, especially for small models.
+
+One `TransformerBlock` = attention + MLP, each with its rails. `num_layers`
+stacks these; think of an assembly line where each station refines the same
+representation without ever discarding it.
+
+### 7. The LM head — turning thoughts into odds
+
+After the final `LayerNorm`, a linear layer (`lm_head`) maps each position's
+vector to one score per character in the vocabulary. These raw scores are
+**logits** — betting odds, not probabilities. Softmax (inside the loss during
+training, explicitly during sampling) turns them into a distribution over what
+comes next.
+
+### 8. Training (`get_batch` + `train`) — learning from the text itself
+
+No labels are needed, because the text supplies its own answers:
+
+```text
+text:     h e l l o   w o r l d
+input x:  h e l l o   w o r l
+target y: e l l o   w o r l d
+```
+
+`get_batch()` picks random `block_size`-long windows, so `y` is just `x` shifted
+by one character. That single trick creates thousands of fill-in-the-blank
+exercises from one article. Each training step then:
+
+1. **Forward pass** — predict next characters for a batch of windows.
+2. **Loss** — cross-entropy scores the predictions. Lower is better; a perfect
+   model scores ~0, and a model guessing uniformly scores ~`ln(vocab_size)`.
+   It is the red pen on the homework: *how surprised were you by the truth?*
+3. **Backward pass** — backpropagation assigns blame to every weight.
+4. **Gradient clipping** — a speed limiter. One weird batch can produce a huge
+   gradient; clipping caps it so the model does not leap off a cliff into `NaN`.
+5. **AdamW step** — each weight nudges in the direction that lowers the loss,
+   with per-parameter step sizes and weight decay.
+
+Every `eval_interval` steps the loop also measures loss on a held-out 10% of the
+text. That is the difference between the practice exam and the final exam:
+if training loss keeps dropping while validation loss stops, the model has
+started memorizing instead of learning.
+
+### 9. Generation (`generate`) — writing one character at a time
+
+Generation is training in reverse, and it is a loop:
+
+1. Encode the prompt.
+2. Keep only the last `block_size` characters — the model's entire memory is
+   its context window, like a conversation you can only remember the last page
+   of.
+3. Run the forward pass and look at the logits for the *final* position only.
+4. Pick a character: `temperature = 0` takes the argmax (greedy and fully
+   deterministic); otherwise temperature reshapes the distribution and `top_k`
+   shortlists the k most likely characters before sampling.
+5. Append the character and repeat — each new character becomes part of the
+   context for the next one. This is *autoregressive* generation: the model
+   improvises, then reads its own improvisation and continues.
+
+Two practical notes from the code:
+
+- `temperature` is a creativity dial, and `top_k` is a shortlist. Low values
+  produce safe, repetitive text; high values produce surprises. See the
+  [sampling knobs](#sampling-knobs) table.
+- There is **no KV-cache**, so every step re-reads the whole window and costs
+  O(T²) in attention. That is fine for a teaching model and is exactly what a
+  real inference engine would optimize first.
+
+### 10. Checkpoints — shipping the recipe, not just the cake
+
+`save_checkpoint()` writes the weights, the architecture config and the
+character vocabulary together. A plain `state_dict` would be a cake with no
+recipe: you could not rebuild a matching model or tokenizer. Because the
+vocabulary travels with the weights, `--generate` needs neither the dataset nor
+the original hyperparameters — and a mismatch raises instead of silently
+producing gibberish.
+
+### Why this design works
+
+The short version: attention lets positions *communicate*, the MLP lets each
+position *think*, residuals and pre-norm let deep stacks *stay trainable*, and
+the causal mask makes next-character prediction a valid self-supervised game.
+Modelling characters means no tokenizer training and no out-of-vocabulary
+problem, at the cost of longer sequences and slower learning than subword
+tokenization. That is the whole trade-off, and it is a good one for a file you
+can read in one sitting.
 
 ---
 
