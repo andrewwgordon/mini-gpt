@@ -54,12 +54,13 @@ Python 3.9+ is required (PyTorch 2.x).
 python minillm.py --train --steps 500
 ```
 
-This downloads WikiText-2, holds out 10% for validation, trains, and writes a
-self-describing checkpoint to `minilm.pt`:
+This downloads WikiText-2 (`wikitext-2-raw-v1`), reserves the final 10% of
+the training split for validation, trains, and writes a self-describing
+checkpoint to `minilm.pt`:
 
 ```
 [INFO] Using device: cpu
-[INFO] Loaded WikiText (train) with 10918110 characters.
+[INFO] Loaded WikiText (train) with ... characters.
 [step 0] loss = 3.4211 | val loss = 3.4188
 [step 50] loss = 2.2044 | val loss = 2.1903
 ...
@@ -82,6 +83,10 @@ python minillm.py --generate --prompt "The quick brown fox" --max_new_tokens 300
 Generation only needs the checkpoint — the dataset is **not** loaded and the
 network is **not** used, because the checkpoint stores its own architecture and
 character vocabulary.
+
+Every prompt character must exist in that vocabulary. An out-of-vocabulary
+prompt fails with a clean error instead of silently dropping characters; use
+text similar to the training corpus.
 
 Deterministic (greedy) sampling:
 
@@ -107,7 +112,7 @@ python minillm.py --generate --prompt "The" --temperature 0
 | `--learning_rate` | `3e-4` | AdamW learning rate |
 | `--steps` | `200` | Training iterations |
 | `--eval_interval` | `50` | Report train/val loss every N steps |
-| `--val_fraction` | `0.1` | Fraction of the corpus held out for validation |
+| `--val_fraction` | `0.1` | Fraction of the **training split** held out as validation |
 | `--grad_clip` | `1.0` | Max gradient norm (`0` disables clipping) |
 | `--max_new_tokens` | `200` | Tokens to sample |
 | `--temperature` | `1.0` | `0` = greedy decoding |
@@ -142,7 +147,9 @@ default: `--allow_partial` is only useful for hand-edited files.
 
 Older `checkpoint.pt` files that contain a bare `state_dict` are **rejected**
 with an explanatory error, because they do not record the config or the
-character→id mapping. Retrain to produce a versioned checkpoint.
+character→id mapping. The recorded `version` is also checked: missing or
+unknown versions are rejected rather than loaded as if the layout matched.
+Retrain to produce a current versioned checkpoint.
 
 `torch.load` is called with `weights_only=True`, so checkpoints cannot execute
 arbitrary code.
@@ -165,9 +172,10 @@ text ──▶ CharTokenizer ──▶ MiniGPT ──▶ logits ──▶ loss �
 
 ### 1. Data loading — the reading material
 
-`load_wikitext()` downloads WikiText-2, a pile of Wikipedia articles. If the
-`datasets` package or the network is missing, it falls back to two sentences of
-sample text — enough to prove the plumbing works, not enough to learn anything.
+`load_wikitext()` downloads WikiText-2 (`wikitext-2-raw-v1`), a pile of
+Wikipedia articles. If the `datasets` package or the network is missing, it
+falls back to one sentence repeated to roughly 8.3k characters — enough to run
+the default training configuration end to end, not enough to learn anything.
 Think of it as a cookbook: you need real ingredients before the recipe means
 anything.
 
@@ -368,17 +376,25 @@ pytest -q
 
 The suite covers tokenizer round-trips and OOV handling, batch boundaries
 (including the "dataset exactly one token longer than `block_size`" case), model
-shapes, config validation, checkpoint round-trips and legacy rejection, training
-with validation, and the `top_k`/`temperature=0`/empty-prompt generation
-regressions, plus the CLI end to end. Tests write only to `tmp_path`.
+shapes, config validation, checkpoint round-trips/version checks/legacy
+rejection, fallback corpus length, raw-line joining, training with validation,
+CLI hyperparameter validation, and the
+`top_k`/`temperature=0`/empty-prompt/OOV-prompt generation regressions, plus the
+CLI end to end. Tests write only to `tmp_path`.
 
 ---
 
 ## Troubleshooting
 
 **"dataset too small: N tokens, needs more than block_size=..."**
-Your corpus (often the offline fallback) is shorter than the context window.
-Lower `--block_size` or install `datasets`/get network access.
+Your corpus is shorter than the context window. The built-in fallback is long
+enough for the default `--block_size 128`, but a custom larger block size may
+not fit. Lower `--block_size` or install `datasets`/get network access.
+
+**"characters not in vocabulary: '...'"**
+The prompt contains characters that never appeared in the training corpus.
+Use different text, or train on data that covers it. The offline fallback is
+lowercase-oriented, so prompts such as `Hello:` may need the real dataset.
 
 **"prompt ... contains no characters from the model vocabulary"**
 The prompt has no character in common with the training corpus. Use different
@@ -406,4 +422,4 @@ Educational project; see [`LICENSE`](LICENSE) (MIT).
 
 - Vaswani et al., *Attention Is All You Need* (2017)
 - Karpathy's `nanoGPT`, which this is a heavily commented descendant of
-- Dataset: WikiText-2 (`Salesforce/wikitext`)
+- Dataset: WikiText-2 raw (`Salesforce/wikitext`, `wikitext-2-raw-v1`)

@@ -6,6 +6,7 @@ and the "silently load a half-initialised model" behaviour.
 """
 
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,45 @@ def test_tokenizer_from_chars_roundtrip(tokenizer):
     assert clone.stoi == tokenizer.stoi
     assert clone.itos == tokenizer.itos
     assert clone.encode(TINY_TEXT) == tokenizer.encode(TINY_TEXT)
+
+
+# ------------------------------------------------------------
+# Data loading
+# ------------------------------------------------------------
+def test_load_wikitext_fallback_is_long_enough(monkeypatch):
+    # A None entry makes `from datasets import load_dataset` raise ImportError,
+    # exercising the same fallback path used when the package is absent.
+    monkeypatch.setitem(sys.modules, "datasets", None)
+
+    text = minillm.load_wikitext("train")
+    n_train = int(len(text) * 0.9)
+
+    assert len(text) > 1000
+    assert n_train > 128
+    assert len(text) - n_train > 128
+
+
+def test_load_wikitext_uses_raw_dataset_and_preserves_single_newlines(monkeypatch):
+    calls = []
+
+    class FakeDataset:
+        data = {"train": {"text": ["hello\n", "world\n"]}}
+
+        def __getitem__(self, split):
+            return self.data[split]
+
+    def fake_load_dataset(name, config=None):
+        calls.append((name, config))
+        return FakeDataset()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "datasets",
+        types.SimpleNamespace(load_dataset=fake_load_dataset),
+    )
+
+    assert minillm.load_wikitext("train") == "hello\nworld\n"
+    assert calls == [("Salesforce/wikitext", "wikitext-2-raw-v1")]
 
 
 # ------------------------------------------------------------
@@ -186,6 +226,24 @@ def test_load_checkpoint_rejects_legacy_bare_state_dict(tmp_path, tiny_model):
         minillm.load_checkpoint(path)
 
 
+@pytest.mark.parametrize("version", ["missing", "unknown"])
+def test_load_checkpoint_rejects_missing_or_unknown_version(
+    tmp_path, tiny_model, tokenizer, tiny_config, version
+):
+    path = tmp_path / "versioned.pt"
+    minillm.save_checkpoint(path, tiny_model, tokenizer, tiny_config)
+
+    payload = torch.load(path, weights_only=True)
+    if version == "missing":
+        payload.pop("version")
+    else:
+        payload["version"] = minillm.CHECKPOINT_VERSION + 1
+    torch.save(payload, path)
+
+    with pytest.raises(ValueError, match="checkpoint version"):
+        minillm.load_checkpoint(path)
+
+
 def test_load_checkpoint_can_allow_partial_load(
     tmp_path, tiny_model, tokenizer, tiny_config
 ):
@@ -272,8 +330,13 @@ def test_generate_rejects_empty_prompt(tiny_model, tokenizer):
 
 
 def test_generate_rejects_fully_oov_prompt(tiny_model, tokenizer):
-    with pytest.raises(ValueError, match="no characters"):
+    with pytest.raises(ValueError, match="not in vocabulary"):
         minillm.generate(tiny_model, tokenizer, "ZZZZ")
+
+
+def test_generate_rejects_partial_oov_prompt(tiny_model, tokenizer):
+    with pytest.raises(ValueError, match="'Z'"):
+        minillm.generate(tiny_model, tokenizer, "hZello")
 
 
 def test_generate_respects_block_size_window(tiny_model, tokenizer):
@@ -313,6 +376,61 @@ def test_cli_generate_from_checkpoint(tmp_path, tiny_model, tokenizer, tiny_conf
 def test_cli_generate_fails_loudly_without_checkpoint(tmp_path):
     with pytest.raises(SystemExit):
         minillm.main(["--generate", "--checkpoint", str(tmp_path / "missing.pt")])
+
+
+@pytest.mark.parametrize("prompt", ["", "ZZZZ"])
+def test_cli_generate_reports_bad_prompt_cleanly(
+    tmp_path, tiny_model, tokenizer, tiny_config, prompt
+):
+    path = tmp_path / "tiny.pt"
+    minillm.save_checkpoint(path, tiny_model, tokenizer, tiny_config)
+
+    with pytest.raises(SystemExit, match="Generation failed"):
+        minillm.main([
+            "--generate",
+            "--checkpoint", str(path),
+            "--prompt", prompt,
+        ])
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--batch_size", "0"),
+        ("--block_size", "0"),
+        ("--embed_dim", "0"),
+        ("--num_heads", "0"),
+        ("--num_layers", "0"),
+        ("--mlp_ratio", "0"),
+        ("--learning_rate", "0"),
+        ("--steps", "0"),
+        ("--eval_interval", "0"),
+        ("--val_fraction", "1.1"),
+        ("--val_fraction", "-0.1"),
+        ("--grad_clip", "-1"),
+    ],
+)
+def test_cli_rejects_invalid_training_hyperparameters(monkeypatch, flag, value):
+    def fail_if_dataset_is_loaded(split="train"):
+        pytest.fail("dataset loaded before CLI validation")
+
+    monkeypatch.setattr(minillm, "load_wikitext", fail_if_dataset_is_loaded)
+
+    with pytest.raises(SystemExit, match=flag):
+        minillm.main(["--train", flag, value])
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--max_new_tokens", "-1"),
+        ("--temperature", "-1"),
+        ("--top_k", "-1"),
+    ],
+)
+def test_cli_rejects_invalid_generation_hyperparameters(flag, value):
+    with pytest.raises(SystemExit, match=flag):
+        minillm.main(["--generate", "--checkpoint", "unused.pt", flag, value])
 
 
 def test_cli_requires_a_task():

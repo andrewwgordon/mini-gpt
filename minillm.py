@@ -2,7 +2,7 @@
 minillm.py — Teaching Edition, Fully Configurable Hyperparameters.
 
 This script demonstrates:
-1. Loading the Salesforce/WikiText dataset (wikitext-2), with a fallback corpus
+1. Loading the Salesforce/WikiText dataset (wikitext-2-raw-v1), with a fallback corpus
 2. A character-level tokenizer that can be serialised into a checkpoint
 3. A GPT-style architecture with configurable layers, heads, MLP ratio, etc.
 4. Training loop with gradient clipping and periodic validation
@@ -18,7 +18,7 @@ Run generation:
 
 Dependencies:
     pip install torch
-    pip install datasets   # optional; a small built-in corpus is used if absent
+    pip install datasets   # optional; a built-in fallback corpus is used if absent
 """
 
 import argparse
@@ -33,23 +33,35 @@ import torch.nn.functional as F
 # ---------------------------------------------------------
 # DATA LOADING — uses HuggingFace WikiText, with an offline fallback
 # ---------------------------------------------------------
+_FALLBACK_TEXT = (
+    "This is fallback sample text used only when the real dataset "
+    "cannot be downloaded.\n"
+)
+# ~8.3k characters: enough for block_size=128 plus a validation split.
+_FALLBACK_REPEATS = 100
+
+
 def load_wikitext(split="train"):
     """
-    Load Salesforce/WikiText (wikitext-2-v1).
+    Load Salesforce/WikiText (wikitext-2-raw-v1).
 
     `datasets` is an optional dependency. If the package is missing, or the
     download fails (offline, renamed dataset, rate limit, ...), the reason is
-    printed and a tiny built-in sample is returned instead. That fallback has
-    only ~25 distinct characters, so a model trained on it learns almost
-    nothing -- it exists so the script still runs end to end.
+    printed and a built-in sample is returned instead. The fallback is a short
+    sentence repeated to roughly 8.3k characters, enough for the default
+    `block_size=128` and `val_fraction=0.1`; it has only ~25 distinct
+    characters, so a model trained on it learns almost nothing -- it exists so
+    the script still runs end to end.
 
     Generation-only runs never call this function: a checkpoint carries its own
     character vocabulary.
     """
     try:
         from datasets import load_dataset
-        ds = load_dataset("Salesforce/wikitext", "wikitext-2-v1")
-        text = "\n".join(ds[split]["text"])
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1")
+        # Raw WikiText lines already include their newline; joining with ""
+        # avoids doubling every line break.
+        text = "".join(ds[split]["text"])
         print(f"[INFO] Loaded WikiText ({split}) with {len(text)} characters.")
         return text
     except Exception as exc:
@@ -58,10 +70,7 @@ def load_wikitext(split="train"):
         else:
             reason = f"{type(exc).__name__}: {exc}"
         print(f"[WARN] Could not load WikiText from HuggingFace ({reason}); using fallback text.")
-        return (
-            "This is fallback sample text used only when the real dataset "
-            "cannot be downloaded.\n"
-        )
+        return _FALLBACK_TEXT * _FALLBACK_REPEATS
 
 # ---------------------------------------------------------
 # CHARACTER TOKENIZER
@@ -851,8 +860,9 @@ def load_checkpoint(path, device="cpu", allow_partial=False):
     Steps:
         1. Read the file with weights_only=True (no arbitrary code execution)
         2. Reject legacy bare state_dicts, which cannot be reloaded safely
-        3. Rebuild the tokenizer from `chars` and the model from `config`
-        4. Load the weights strictly
+        3. Reject payloads whose recorded version is not CHECKPOINT_VERSION
+        4. Rebuild the tokenizer from `chars` and the model from `config`
+        5. Load the weights strictly
 
     Raises instead of silently generating from a half-initialised model: a
     warning followed by garbage output is worse than a clear error.
@@ -884,6 +894,13 @@ def load_checkpoint(path, device="cpu", allow_partial=False):
             f"{path} is a legacy/bare state_dict checkpoint. It does not record "
             "the model config or character vocabulary, so it cannot be reloaded "
             "safely. Re-run training to write a versioned checkpoint."
+        )
+
+    version = payload.get("version")
+    if version != CHECKPOINT_VERSION:
+        raise ValueError(
+            f"{path} has checkpoint version {version!r}; this script reads "
+            f"version {CHECKPOINT_VERSION}"
         )
 
     # Validate before instantiating anything: a bad block_size or an
@@ -1599,8 +1616,8 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
     and uses the extended sequence to predict the next token, and so on.
     
     Generation process:
-        1. Encode the prompt into tokens (characters outside the vocabulary are
-           dropped; an empty result is an error)
+        1. Encode the prompt into tokens. Characters outside the vocabulary are
+           rejected with a ValueError, so the returned prompt is unchanged.
         2. Feed the last block_size tokens through the model
         3. Take the logits for the final position
         4. Greedy-pick (temperature == 0) or top-k sample (temperature > 0)
@@ -1635,8 +1652,9 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
         supplied tokenizer.
 
     Raises:
-        ValueError: for a negative temperature or top_k, or for a prompt that
-                    contains no character from the model vocabulary.
+        ValueError: for a negative temperature or top_k, for a prompt that
+                    contains no characters from the model vocabulary, or for a
+                    prompt containing characters outside the vocabulary.
 
     Notes:
         - Runs under @torch.no_grad(): no autograd graph, much less memory.
@@ -1683,11 +1701,13 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=1.0, top_
     # dtype must be long (nn.Embedding needs integer indices) and the tensor must
     # live on the same device as the model.
     device = next(model.parameters()).device
-    prompt_ids = tokenizer.encode(prompt)
+    # strict=True makes any out-of-vocabulary prompt character an explicit
+    # error instead of silently changing the prompt before generation.
+    prompt_ids = tokenizer.encode(prompt, strict=True)
 
-    # encode() silently drops unknown characters, so a prompt can encode to an
-    # empty list. Feeding a (1, 0) tensor would make logits[:, -1, :] fail with a
-    # confusing IndexError, so fail early with an actionable message instead.
+    # An empty prompt encodes to an empty list. Feeding a (1, 0) tensor would
+    # make logits[:, -1, :] fail with a confusing IndexError, so fail early
+    # with an actionable message instead.
     if not prompt_ids:
         raise ValueError(
             f"prompt {prompt!r} contains no characters from the model vocabulary"
@@ -1876,7 +1896,7 @@ def parse_args(argv=None):
         "--val_fraction",
         type=float,
         default=0.1,
-        help="fraction of the corpus held out for validation",
+        help="fraction of the training split held out as validation",
     )
     parser.add_argument(
         "--grad_clip",
@@ -1940,9 +1960,8 @@ def resolve_device(name):
 
 def _generate_and_print(model, tokenizer, args):
     """Run generate() with the CLI's sampling settings and print the result."""
-    print("\n=== GENERATED TEXT ===\n")
-    print(
-        generate(
+    try:
+        text = generate(
             model,
             tokenizer,
             args.prompt,
@@ -1950,7 +1969,62 @@ def _generate_and_print(model, tokenizer, args):
             temperature=args.temperature,
             top_k=args.top_k,
         )
-    )
+    except Exception as exc:
+        # Turn documented generation failures (bad prompt, bad sampling knobs)
+        # into a clean CLI error instead of leaking a traceback.
+        raise SystemExit(f"[ERROR] Generation failed: {exc}") from None
+
+    print("\n=== GENERATED TEXT ===\n")
+    print(text)
+
+
+def validate_cli_args(args):
+    """Reject nonsensical CLI values before loading data or building a model.
+
+    Only flags relevant to the selected mode are checked, so a generation-only
+    run is not blocked by an unused training flag.
+    """
+
+    def check(flag, value, rule, valid):
+        if not valid:
+            raise SystemExit(f"[ERROR] {flag} must be {rule}, got {value}")
+
+    if args.train:
+        for flag, value in (
+            ("--batch_size", args.batch_size),
+            ("--block_size", args.block_size),
+            ("--embed_dim", args.embed_dim),
+            ("--num_heads", args.num_heads),
+            ("--num_layers", args.num_layers),
+            ("--mlp_ratio", args.mlp_ratio),
+            ("--steps", args.steps),
+            ("--eval_interval", args.eval_interval),
+        ):
+            check(flag, value, ">= 1", value >= 1)
+        check(
+            "--embed_dim",
+            args.embed_dim,
+            "divisible by --num_heads",
+            args.embed_dim % args.num_heads == 0,
+        )
+        check("--learning_rate", args.learning_rate, "> 0", args.learning_rate > 0)
+        check(
+            "--val_fraction",
+            args.val_fraction,
+            "in the range [0, 1)",
+            0 <= args.val_fraction < 1,
+        )
+        check("--grad_clip", args.grad_clip, ">= 0", args.grad_clip >= 0)
+
+    if args.generate:
+        check(
+            "--max_new_tokens",
+            args.max_new_tokens,
+            ">= 0",
+            args.max_new_tokens >= 0,
+        )
+        check("--temperature", args.temperature, ">= 0", args.temperature >= 0)
+        check("--top_k", args.top_k, ">= 0", args.top_k >= 0)
 
 
 def main(argv=None):
@@ -1964,6 +2038,8 @@ def main(argv=None):
 
     if not (args.train or args.generate):
         raise SystemExit("[ERROR] choose --train and/or --generate")
+
+    validate_cli_args(args)
 
     device = resolve_device(args.device)
     torch.manual_seed(args.seed)
@@ -1999,9 +2075,12 @@ def main(argv=None):
 
     data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
 
-    # Hold out a tail split for validation. A validation window needs more than
-    # block_size tokens; when the corpus is too small we warn and train without
-    # validation rather than silently reporting training loss as if it were val.
+    # Hold out the tail of the training split for validation. This is not the
+    # official WikiText validation split; keeping the split inside the training
+    # corpus means the tokenizer vocabulary covers every validation character.
+    # A validation window needs more than block_size tokens; when the split is
+    # too small we warn and train without validation rather than silently
+    # reporting training loss as if it were val.
     n_train = int(len(data) * (1.0 - args.val_fraction))
     train_data, val_data = data[:n_train], data[n_train:]
 
