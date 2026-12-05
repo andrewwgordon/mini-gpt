@@ -170,6 +170,24 @@ text ──▶ CharTokenizer ──▶ MiniGPT ──▶ logits ──▶ loss �
          (chars → ids)      (predict)   (scores)   (feedback)
 ```
 
+The same pipeline as a flowchart, including the feedback loop that makes it
+learning rather than just inference:
+
+```mermaid
+flowchart LR
+    T["Text corpus"] --> TK["CharTokenizer<br/>characters to ids"]
+    TK --> D["Token tensor<br/>one id per character"]
+    D --> B["get_batch<br/>random (B, T) windows"]
+    B --> M["MiniGPT forward pass"]
+    M --> L["Logits<br/>(B, T, vocab_size)"]
+    L --> LOSS["Cross-entropy loss"]
+    LOSS --> BP["Backpropagation"]
+    BP --> UP["AdamW weight update"]
+    UP -.->|"next training step"| B
+    UP --> DONE["Training loop finished"]
+    DONE --> CK["Checkpoint<br/>weights + config + vocabulary"]
+```
+
 ### 1. Data loading — the reading material
 
 `load_wikitext()` downloads WikiText-2 (`wikitext-2-raw-v1`), a pile of
@@ -178,6 +196,23 @@ falls back to one sentence repeated to roughly 8.3k characters — enough to run
 the default training configuration end to end, not enough to learn anything.
 Think of it as a cookbook: you need real ingredients before the recipe means
 anything.
+
+```mermaid
+flowchart TD
+    A["load_wikitext('train')"] --> B{"datasets installed<br/>and network reachable?"}
+    B -->|yes| C["WikiText-2 raw<br/>Wikipedia articles"]
+    B -->|no| D["Fallback text<br/>one sentence, roughly 8.3k chars"]
+    C --> E["One long character corpus"]
+    D --> E
+    E --> F["First 90%<br/>train_data"]
+    E --> G["Last 10%<br/>val_data"]
+    F --> H{"longer than block_size?"}
+    G --> I{"longer than block_size?"}
+    H -->|no| J["Error: corpus too small"]
+    H -->|yes| K["Training can start"]
+    I -->|no| L["Warn: train without validation"]
+    I -->|yes| M["Validation loss available"]
+```
 
 ### 2. Tokenizer (`CharTokenizer`) — turning text into numbers
 
@@ -189,6 +224,22 @@ tile has a fixed number printed on it:
 ```python
 encode("hello")  # -> [7, 4, 11, 11, 14]
 decode([7, 4, 11, 11, 14])  # -> "hello"
+```
+
+The tokenizer is a two-way lookup table built from the corpus:
+
+```mermaid
+flowchart LR
+    C["Training corpus"] --> V["Sorted set of characters"]
+    V --> M["Vocabulary<br/>stoi: char to id<br/>itos: id to char"]
+    M --> ENC["encode(text)"]
+    M --> DEC["decode(ids)"]
+    ENC --> R{"Unknown character?"}
+    R -->|"no"| IDS["Integer ids"]
+    R -->|"yes, strict=False"| DROP["Drop the character"]
+    R -->|"yes, strict=True"| ERR["ValueError"]
+    IDS --> DEC
+    DEC --> TXT["Reconstructed text"]
 ```
 
 Because the mapping is arbitrary but fixed, it is saved inside the checkpoint —
@@ -210,6 +261,16 @@ Attention has no built-in sense of order — without the seat number, "dog bites
 man" and "man bites dog" would look identical. Adding the vectors gives each
 token a representation of *who it is and where it sits*.
 
+```mermaid
+flowchart LR
+    ID["Token id<br/>e.g. 7"] --> TE["Token embedding<br/>What character am I?"]
+    POS["Position index<br/>0, 1, 2, ..."] --> PE["Position embedding<br/>Where in the line am I?"]
+    TE --> ADD(("+"))
+    PE --> ADD
+    ADD --> X["x<br/>(B, T, embed_dim)"]
+    X --> BLK["Transformer block stack"]
+```
+
 ### 4. Attention (`SelfAttention`) — the group conversation
 
 This is the heart of the transformer, and it is best seen as a Q&A session:
@@ -217,6 +278,22 @@ This is the heart of the transformer, and it is best seen as a Q&A session:
 - every token asks a **query** ("what am I looking for?"),
 - every token offers a **key** ("what do I contain?"), and
 - every token carries a **value** ("here is the information I can share").
+
+```mermaid
+flowchart LR
+    X["x (B, T, C)"] --> Q["Query projection<br/>what am I looking for?"]
+    X --> K["Key projection<br/>what do I contain?"]
+    X --> V["Value projection<br/>what can I share?"]
+    Q --> S["Scores<br/>Q x K^T / sqrt(head_dim)"]
+    K --> S
+    S --> MASK["Causal mask<br/>future positions = -inf"]
+    MASK --> SOFT["Softmax<br/>weights sum to 1"]
+    SOFT --> BLEND["Weighted sum of values"]
+    V --> BLEND
+    BLEND --> CAT["Concatenate heads"]
+    CAT --> PROJ["Output projection"]
+    PROJ --> OUT["Context-aware x"]
+```
 
 Comparing a query with every key gives a relevance score, `softmax(QKᵀ / √d)`
 turns the scores into weights that sum to 1, and the output is a weighted blend
@@ -239,6 +316,19 @@ Think of a panel of specialists — one tracks punctuation, one tracks word
 endings, one tracks spacing — whose notes are concatenated and mixed by a final
 linear layer.
 
+```mermaid
+flowchart LR
+    X["x (B, T, C)"] --> SPLIT["Split C into H heads"]
+    SPLIT --> H1["Head 1<br/>C/H dims"]
+    SPLIT --> H2["Head 2<br/>C/H dims"]
+    SPLIT --> H3["Head H<br/>C/H dims"]
+    H1 --> CAT["Concatenate"]
+    H2 --> CAT
+    H3 --> CAT
+    CAT --> PROJ["Project back to C"]
+    PROJ --> Y["Output (B, T, C)"]
+```
+
 ### 5. The MLP — private thinking
 
 After the conversation, each position passes through a small feedforward network
@@ -249,6 +339,14 @@ network is applied to each token independently, with no new information from
 anyone else. The 4× expansion is like spreading your notes out on a bigger table
 before condensing them back into a summary.
 
+```mermaid
+flowchart LR
+    X["x per position<br/>dim"] --> L1["Linear<br/>dim to mlp_ratio x dim"]
+    L1 --> R["ReLU"]
+    R --> L2["Linear<br/>mlp_ratio x dim to dim"]
+    L2 --> Y["Output<br/>same shape as input"]
+```
+
 ### 6. Residuals and LayerNorm — the safety rails
 
 Each block wraps both parts in two cheap tricks:
@@ -256,6 +354,19 @@ Each block wraps both parts in two cheap tricks:
 ```python
 x = x + attention(norm(x))   # keep the original, add the edit
 x = x + mlp(norm(x))
+```
+
+```mermaid
+flowchart TD
+    X["Block input x"] --> N1["LayerNorm"]
+    X --> R1(("+"))
+    N1 --> A["Multi-head causal<br/>self-attention"]
+    A --> R1
+    R1 --> N2["LayerNorm"]
+    R1 --> R2(("+"))
+    N2 --> M["MLP<br/>Linear -> ReLU -> Linear"]
+    M --> R2
+    R2 --> OUT["Block output"]
 ```
 
 - **Residual connection** — the `+ x` is *track changes* in a document: the
@@ -270,6 +381,23 @@ x = x + mlp(norm(x))
 One `TransformerBlock` = attention + MLP, each with its rails. `num_layers`
 stacks these; think of an assembly line where each station refines the same
 representation without ever discarding it.
+
+The complete model is that assembly line from token ids to next-character logits:
+
+```mermaid
+flowchart TD
+    I["Token ids<br/>(B, T)"] --> TE["Token embedding"]
+    I --> PE["Position embedding<br/>positions 0 to T-1"]
+    TE --> ADD(("+"))
+    PE --> ADD
+    ADD --> B1["TransformerBlock 1"]
+    B1 --> B2["TransformerBlock 2"]
+    B2 --> B3["..."]
+    B3 --> BN["TransformerBlock num_layers"]
+    BN --> LN["Final LayerNorm"]
+    LN --> HEAD["LM head<br/>embed_dim to vocab_size"]
+    HEAD --> O["Logits<br/>(B, T, vocab_size)"]
+```
 
 ### 7. The LM head — turning thoughts into odds
 
@@ -303,6 +431,27 @@ exercises from one article. Each training step then:
 5. **AdamW step** — each weight nudges in the direction that lowers the loss,
    with per-parameter step sizes and weight decay.
 
+The loop in diagram form:
+
+```mermaid
+flowchart TD
+    A["get_batch<br/>random x windows"] --> B["y = x shifted by one character"]
+    B --> C["Forward pass<br/>logits = model(x)"]
+    C --> D["Cross-entropy loss<br/>compare logits with y"]
+    D --> E["opt.zero_grad()"]
+    E --> F["loss.backward()<br/>compute gradients"]
+    F --> G{"grad_clip > 0?"}
+    G -->|yes| H["Clip gradient norm"]
+    G -->|no| I["opt.step()<br/>AdamW update"]
+    H --> I
+    I --> J{"step 0, eval_interval,<br/>or final step?"}
+    J -->|yes| K["Log train loss<br/>and validation loss"]
+    J -->|no| L{"more steps left?"}
+    K --> L
+    L -->|yes| A
+    L -->|no| M["save_checkpoint"]
+```
+
 Every `eval_interval` steps the loop also measures loss on a held-out 10% of the
 text. That is the difference between the practice exam and the final exam:
 if training loss keeps dropping while validation loss stops, the model has
@@ -324,6 +473,27 @@ Generation is training in reverse, and it is a loop:
    context for the next one. This is *autoregressive* generation: the model
    improvises, then reads its own improvisation and continues.
 
+```mermaid
+flowchart TD
+    P["Prompt text"] --> E["Encode with strict vocabulary check"]
+    E --> W["Keep last block_size tokens"]
+    W --> F["Forward pass"]
+    F --> L["Logits for the final position only"]
+    L --> T{"temperature == 0?"}
+    T -->|yes| G["argmax<br/>greedy, deterministic"]
+    T -->|no| D["Divide logits by temperature"]
+    D --> K{"top_k > 0?"}
+    K -->|yes| F2["Keep k highest logits<br/>rest = -inf"]
+    K -->|no| S["Softmax"]
+    F2 --> S
+    S --> M["multinomial sample"]
+    G --> A["Append character to context"]
+    M --> A
+    A --> Q{"max_new_tokens reached?"}
+    Q -->|no| W
+    Q -->|yes| O["Decode full sequence<br/>prompt + generated text"]
+```
+
 Two practical notes from the code:
 
 - `temperature` is a creativity dial, and `top_k` is a shortlist. Low values
@@ -342,6 +512,25 @@ vocabulary travels with the weights, `--generate` needs neither the dataset nor
 the original hyperparameters — and a mismatch raises instead of silently
 producing gibberish.
 
+```mermaid
+flowchart LR
+    subgraph SAVE["save_checkpoint()"]
+        W["Model weights"] --> CK[("minilm.pt")]
+        CFG["Architecture config"] --> CK
+        VOC["Character vocabulary"] --> CK
+    end
+    CK --> READ["load_checkpoint()"]
+    subgraph LOAD["Validation and rebuild"]
+        READ --> V{"Supported version?"}
+        V -->|no| ERR["Reject file"]
+        V -->|yes| C2["Validate config"]
+        C2 --> M2["Rebuild MiniGPT"]
+        C2 --> T2["Rebuild CharTokenizer"]
+        M2 --> READY["Model + tokenizer ready"]
+        T2 --> READY
+    end
+```
+
 ### Why this design works
 
 The short version: attention lets positions *communicate*, the MLP lets each
@@ -351,6 +540,18 @@ Modelling characters means no tokenizer training and no out-of-vocabulary
 problem, at the cost of longer sequences and slower learning than subword
 tokenization. That is the whole trade-off, and it is a good one for a file you
 can read in one sitting.
+
+```mermaid
+flowchart LR
+    AT["Self-attention"] --> COM["Positions communicate"]
+    ML["MLP"] --> THINK["Each position thinks alone"]
+    RN["Residuals + pre-norm"] --> DEEP["Deep stacks stay trainable"]
+    CM["Causal mask"] --> GAME["Legal next-character<br/>prediction game"]
+    COM --> GPT["Trainable MiniGPT"]
+    THINK --> GPT
+    DEEP --> GPT
+    GAME --> GPT
+```
 
 ---
 
